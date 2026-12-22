@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.py[cod]
+*.h5
+*.download
+*.log
+.analysis_storage/
+*.nii
+*.nii.gz
+*.mgh
+*.mgz

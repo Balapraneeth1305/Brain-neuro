@@ -1,0 +1,6 @@
+torch
+numpy
+scipy>=1.11
+nibabel>=5.2,<6
+monai>=1.4,<2
+pillow

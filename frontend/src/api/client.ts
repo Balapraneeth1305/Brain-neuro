@@ -1,0 +1,379 @@
+import axios from 'axios'
+
+export const API_KEY_STORAGE_KEY = 'neurotwin-api-key'
+
+export interface HealthResponse {
+  status: string
+  database: string
+  device: string
+  model_version: string
+  modalities: string[]
+  regions: string[]
+}
+
+export interface PredictionSlice {
+  name: string
+  slice_index: number
+  tumor_pixels: number
+  images: Record<string, string>
+  mask_overlay: string
+  heatmap: string
+}
+
+export interface PredictionResponse {
+  analysis_id: string
+  slice_count: number
+  tumor_detected: boolean
+  confidence: number | null
+  volume_cm3: number
+  volume_breakdown_cm3: Record<string, number>
+  dice_vs_ground_truth: Record<string, number> | null
+  tumor_centroid: [number, number, number] | null
+  tumor_points: [number, number, number][]
+  image_size: [number, number]
+  modalities: string[]
+  regions: string[]
+  slices: PredictionSlice[]
+}
+
+export interface AnalysisSummary {
+  id: string
+  created_at: string
+  patient_ref: string | null
+  slice_count: number
+  tumor_detected: boolean
+  confidence: number | null
+  volume_cm3: number
+  volume_breakdown_cm3: Record<string, number>
+  dice_vs_ground_truth: Record<string, number> | null
+  tumor_centroid: [number, number, number] | null
+  model_version: string
+}
+
+export interface AnalysisListResponse {
+  items: AnalysisSummary[]
+  page: number
+  page_size: number
+  total: number
+}
+
+export interface AnalysisDetail extends AnalysisSummary {
+  slices: { slice_index: number; tumor_pixels: number }[]
+}
+
+const apiClient = axios.create({
+  baseURL: import.meta.env.VITE_API_URL ?? '',
+  timeout: 60 * 60 * 1000,
+})
+
+apiClient.interceptors.request.use((config) => {
+  const apiKey = sessionStorage.getItem(API_KEY_STORAGE_KEY)?.trim()
+  if (apiKey && !config.headers.has('X-API-Key')) config.headers.set('X-API-Key', apiKey)
+  return config
+})
+
+export async function validateApiKey(apiKey: string) {
+  await apiClient.get<AnalysisListResponse>('/analyses', {
+    params: { page: 1, page_size: 1 },
+    headers: { 'X-API-Key': apiKey },
+  })
+}
+
+export async function getHealth() {
+  const { data } = await apiClient.get<HealthResponse>('/health')
+  return data
+}
+
+export async function analyzeSlices(
+  files: File[],
+  onUploadProgress?: (percent: number) => void,
+) {
+  const body = new FormData()
+  files.forEach((file) => body.append('files', file))
+  const { data } = await apiClient.post<PredictionResponse>('/predict', body, {
+    onUploadProgress: (event) => {
+      if (event.total) onUploadProgress?.(Math.round((event.loaded / event.total) * 100))
+    },
+  })
+  return data
+}
+
+export async function getAnalyses(page = 1, pageSize = 25) {
+  const { data } = await apiClient.get<AnalysisListResponse>('/analyses', {
+    params: { page, page_size: pageSize },
+  })
+  return data
+}
+
+export async function getAnalysis(id: string) {
+  const { data } = await apiClient.get<AnalysisDetail>(`/analyses/${encodeURIComponent(id)}`)
+  return data
+}
+
+export async function deleteAnalysis(id: string) {
+  await apiClient.delete(`/analyses/${encodeURIComponent(id)}`)
+}
+
+export type VolumetricTask = 'tumor' | 'anatomy' | 'both'
+export type VolumetricStatus = 'uploaded' | 'queued' | 'processing' | 'completed' | 'failed'
+
+export interface VolumetricGeometrySummary {
+  shape_xyz: number[] | null
+  voxel_spacing_mm: number[] | null
+  voxel_volume_mm3: number | null
+  axis_codes: string[] | null
+}
+
+export interface VolumetricAnalysisSummary {
+  analysis_id: string
+  task: VolumetricTask
+  status: VolumetricStatus
+  patient_ref: string | null
+  created_at: string | null
+  started_at: string | null
+  completed_at: string | null
+  error_message: string | null
+  modalities_provided: string[]
+  modalities_missing: string[]
+  geometry: VolumetricGeometrySummary
+  tumor_detected: boolean | null
+  tumor_volume_cm3: number | null
+  detected_structure_count: number | null
+  model_versions: Record<string, string>
+  warnings: string[]
+}
+
+export interface VolumetricAnalysisResults extends VolumetricAnalysisSummary {
+  geometry_full: Record<string, unknown>
+  tumor_results: Record<string, unknown> | null
+  anatomy_results: Record<string, unknown> | null
+  metrics_vs_ground_truth: Record<string, unknown> | null
+  artifacts: Record<string, string>
+  clinical_status: string
+}
+
+export interface VolumetricHistoryResponse {
+  items: VolumetricAnalysisSummary[]
+  page: number
+  page_size: number
+  total: number
+}
+
+export interface VolumetricModelStatus {
+  available: boolean
+  checkpoint: string
+  version: string
+}
+
+export interface VolumetricModelsStatusResponse {
+  models: {
+    tumor_3d: VolumetricModelStatus
+    anatomy_3d: VolumetricModelStatus
+  }
+  clinical_status: string
+}
+
+export interface TumorRegionMetric {
+  dice: number
+  iou: number
+  precision: number
+  recall: number
+  hd95_mm: number | null
+  prediction_voxels: number
+  reference_voxels: number
+  prediction_volume_cm3: number | null
+  reference_volume_cm3: number | null
+  absolute_volume_error_cm3: number | null
+  signed_volume_error_cm3: number | null
+}
+
+export interface TumorMetricsReport {
+  regions: Record<string, TumorRegionMetric | null>
+  macro_dice: number | null
+  macro_iou: number | null
+  macro_hd95_mm: number | null
+  evaluated_region_count: number
+}
+
+export interface TumorResultsPayload {
+  tumor_detected: boolean
+  confidence?: number | null
+  total_volume_cm3: number
+  hierarchical_volumes_cm3?: Record<string, number>
+  hierarchical_volumes_mm3?: Record<string, number>
+  disjoint_volumes_cm3?: Record<string, number>
+  disjoint_volumes_mm3?: Record<string, number>
+  voxel_spacing_mm?: [number, number, number]
+  voxel_volume_mm3?: number
+  centroid_voxel?: [number, number, number] | null
+  centroid_world_mm?: [number, number, number] | null
+  modalities_provided?: string[]
+  modalities_missing?: string[]
+  threshold?: number
+  label_encoding?: Record<string, string>
+}
+
+export interface AnatomyStructureMeasurement {
+  name: string
+  voxel_count: number
+  volume_mm3: number
+  centroid_mm: [number, number, number]
+  bbox_voxel_min: [number, number, number]
+  bbox_voxel_max: [number, number, number]
+}
+
+export interface AnatomyResultsPayload {
+  detected_structure_count: number
+  total_segmented_volume_cm3?: number
+  total_segmented_volume_mm3?: number
+  structures?: Record<string, AnatomyStructureMeasurement>
+  source_axis_codes?: string[]
+  label_vocabulary?: string
+}
+
+export async function getVolumetricModelsStatus() {
+  const { data } = await apiClient.get<VolumetricModelsStatusResponse>('/api/v1/models/status')
+  return data
+}
+
+export async function uploadNiftiScans(
+  files: Partial<Record<'t1' | 't1ce' | 't2' | 'flair' | 'ground_truth', File>>,
+  patientRef?: string,
+  onUploadProgress?: (percent: number) => void,
+) {
+  const body = new FormData()
+  Object.entries(files).forEach(([field, file]) => {
+    if (file) body.append(field, file)
+  })
+  if (patientRef?.trim()) body.append('patient_ref', patientRef.trim())
+  const { data } = await apiClient.post<VolumetricAnalysisSummary>('/api/v1/uploads', body, {
+    onUploadProgress: (event) => {
+      if (event.total) onUploadProgress?.(Math.round((event.loaded / event.total) * 100))
+    },
+  })
+  return data
+}
+
+export async function downloadArtifactBlob(url: string) {
+  const { data } = await apiClient.get<Blob>(url, { responseType: 'blob' })
+  return data
+}
+
+export async function runVolumetricAnalysis(analysisId: string, task: VolumetricTask = 'tumor') {
+  const { data } = await apiClient.post<VolumetricAnalysisSummary>(
+    `/api/v1/analyses/${encodeURIComponent(analysisId)}/run`,
+    null,
+    { params: { task } },
+  )
+  return data
+}
+
+export async function getVolumetricAnalysis(analysisId: string) {
+  const { data } = await apiClient.get<VolumetricAnalysisSummary>(
+    `/api/v1/analyses/${encodeURIComponent(analysisId)}`,
+  )
+  return data
+}
+
+export async function getVolumetricResults(analysisId: string) {
+  const { data } = await apiClient.get<VolumetricAnalysisResults>(
+    `/api/v1/analyses/${encodeURIComponent(analysisId)}/results`,
+  )
+  return data
+}
+
+export async function getVolumetricHistory(page = 1, pageSize = 20, task?: VolumetricTask, status?: VolumetricStatus) {
+  const { data } = await apiClient.get<VolumetricHistoryResponse>('/api/v1/analyses', {
+    params: { page, page_size: pageSize, ...(task ? { task } : {}), ...(status ? { status } : {}) },
+  })
+  return data
+}
+
+export async function deleteVolumetricAnalysis(analysisId: string) {
+  await apiClient.delete(`/api/v1/analyses/${encodeURIComponent(analysisId)}`)
+}
+
+export interface SceneStructure {
+  id: string
+  category: 'anatomy' | 'tumor'
+  label_id: number
+  name: string
+  hemisphere: string
+  color: string
+  default_opacity: number
+  mesh_file: string
+  mesh_url?: string
+  mesh_format: 'glb'
+  extractor?: string
+  voxel_count: number
+  volume_mm3: number
+  volume_cm3: number
+  surface_area_mm2: number
+  centroid_ras_mm: [number, number, number]
+  bbox_ras_mm: {
+    min: [number, number, number]
+    max: [number, number, number]
+  }
+  vertex_count: number
+  face_count: number
+}
+
+export interface SceneManifest {
+  analysis_id?: string
+  schema_version: string
+  coordinate_frame: 'RAS_mm'
+  source_shape_xyz: [number, number, number]
+  voxel_spacing_mm: [number, number, number]
+  voxel_volume_mm3: number
+  axis_codes: [string, string, string]
+  source_affine: number[][]
+  center_ras_mm: [number, number, number]
+  bounding_box_ras_mm: {
+    min: [number, number, number]
+    max: [number, number, number]
+  }
+  total_vertices: number
+  total_faces: number
+  structures: SceneStructure[]
+  clinical_status: string
+}
+
+export async function getVolumetricScene(analysisId: string) {
+  const { data } = await apiClient.get<SceneManifest>(
+    `/api/v1/analyses/${encodeURIComponent(analysisId)}/scene`,
+  )
+  return data
+}
+
+export async function fetchArtifactArrayBuffer(url: string, signal?: AbortSignal) {
+  const { data } = await apiClient.get<ArrayBuffer>(url, {
+    responseType: 'arraybuffer',
+    signal,
+  })
+  return data
+}
+
+export function getApiErrorMessage(error: unknown): string {
+  if (axios.isAxiosError<{ detail?: string; message?: string }>(error)) {
+    if (!error.response) {
+      if (error.code === 'ECONNABORTED') {
+        return 'Request timed out after 60 minutes. Check the backend and retry.'
+      }
+      return `Network error: ${error.message || 'the backend could not be reached'}. Check that the API is running and the URL is correct.`
+    }
+
+    const status = error.response.status
+    const detail = error.response.data?.detail || error.response.data?.message
+    if (typeof detail === 'string') return detail
+    const responseData = error.response.data as { status?: unknown; database?: unknown }
+    if (status === 503 && typeof responseData?.database === 'string') {
+      return `API health is degraded: database status is ${responseData.database}.`
+    }
+    if (status === 401) return 'Authentication required: provide an X-API-Key.'
+    if (status === 403) return 'The configured API key is invalid or inactive.'
+    if (status === 413) return 'The upload exceeds the backend request-size or file-count limit.'
+    if (status === 429) return 'Rate limit reached (30 requests per minute). Wait briefly, then retry.'
+    return `Backend request failed with HTTP ${status}.`
+  }
+  return error instanceof Error ? error.message : 'Unexpected API error.'
+}
