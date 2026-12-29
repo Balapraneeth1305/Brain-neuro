@@ -27,7 +27,7 @@ function createIllustrationPoints() {
   for (let index = 0; index < 130; index += 1) {
     const angle = index * 2.399
     const radius = 0.045 + ((index * 37) % 100) / 1400
-    points.push([0.38 + Math.cos(angle) * radius, 0.08 + Math.sin(angle) * radius, 0.08 + Math.sin(angle * 0.6) * radius])
+    points.push([0.34 + Math.cos(angle) * radius, 0.08 + Math.sin(angle) * radius, 0.18 + Math.sin(angle * 0.6) * radius])
   }
   return points
 }
@@ -49,21 +49,20 @@ function BrainSurface({ opacity, wireframe }: { opacity: number; wireframe: bool
 
   return (
     <group>
-      <mesh geometry={geometry} scale={[1, 0.77, 0.84]}>
+      <mesh geometry={geometry} scale={[1, 0.77, 0.84]} renderOrder={1}>
         <meshPhysicalMaterial
           color="#8bbaf0"
           roughness={0.37}
           metalness={0.04}
           transparent
-          opacity={opacity}
-          transmission={0.13}
-          thickness={0.3}
+          opacity={opacity * 0.68}
+          depthWrite={false}
           wireframe={wireframe}
-          side={THREE.DoubleSide}
+          side={THREE.FrontSide}
         />
       </mesh>
-      <mesh geometry={geometry} scale={[0.985, 0.758, 0.825]} position={[0, 0, 0]}>
-        <meshBasicMaterial color="#b9d8fa" transparent opacity={0.12} wireframe />
+      <mesh geometry={geometry} scale={[0.985, 0.758, 0.825]} position={[0, 0, 0]} renderOrder={1}>
+        <meshBasicMaterial color="#b9d8fa" transparent opacity={0.1} depthWrite={false} wireframe />
       </mesh>
       <mesh position={[0, -0.02, 0]}>
         <sphereGeometry args={[0.04, 12, 12]} />
@@ -76,10 +75,12 @@ function BrainSurface({ opacity, wireframe }: { opacity: number; wireframe: bool
 function TumorCloud({
   rawPoints,
   pointSize,
+  illustrative = false,
   onSelect,
 }: {
   rawPoints: [number, number, number][]
   pointSize: number
+  illustrative?: boolean
   onSelect: () => void
 }) {
   const geometry = useMemo(() => {
@@ -88,28 +89,45 @@ function TumorCloud({
       bufferGeometry.setAttribute('position', new THREE.Float32BufferAttribute([], 3))
       return bufferGeometry
     }
-    const zValues = rawPoints.map((point) => point[2])
-    const minZ = Math.min(...zValues)
-    const maxZ = Math.max(...zValues)
     const positions = new Float32Array(rawPoints.length * 3)
-    rawPoints.forEach(([x, y, z], index) => {
-      positions[index * 3] = (x / 120 - 1) * 0.9
-      positions[index * 3 + 1] = (1 - y / 120) * 0.68
-      positions[index * 3 + 2] = maxZ === minZ ? 0 : ((z - minZ) / (maxZ - minZ) - 0.5) * 1.25
-    })
+    if (illustrative) {
+      rawPoints.forEach(([x, y, z], index) => {
+        positions[index * 3] = x
+        positions[index * 3 + 1] = y
+        positions[index * 3 + 2] = z
+      })
+    } else {
+      const zValues = rawPoints.map((point) => point[2])
+      const minZ = Math.min(...zValues)
+      const maxZ = Math.max(...zValues)
+      rawPoints.forEach(([x, y, z], index) => {
+        positions[index * 3] = (x / 120 - 1) * 0.9
+        positions[index * 3 + 1] = (1 - y / 120) * 0.68
+        positions[index * 3 + 2] = maxZ === minZ ? 0 : ((z - minZ) / (maxZ - minZ) - 0.5) * 1.25
+      })
+    }
     bufferGeometry.setAttribute('position', new THREE.BufferAttribute(positions, 3))
     return bufferGeometry
-  }, [rawPoints])
+  }, [rawPoints, illustrative])
 
   return (
     <points
       geometry={geometry}
+      renderOrder={3}
       onPointerDown={(event: ThreeEvent<PointerEvent>) => {
         event.stopPropagation()
         onSelect()
       }}
     >
-      <pointsMaterial color={regionColors.Enhancing} size={pointSize} sizeAttenuation transparent opacity={0.95} depthWrite={false} />
+      <pointsMaterial
+        color={regionColors.Enhancing}
+        size={pointSize}
+        sizeAttenuation
+        transparent
+        opacity={0.98}
+        depthWrite={false}
+        depthTest={!illustrative}
+      />
     </points>
   )
 }
@@ -156,13 +174,15 @@ function Scene({
 
   return (
     <>
-      <color attach="background" args={['#f5f9ff']} />
+      {!illustrative && <color attach="background" args={['#f5f9ff']} />}
       <ambientLight intensity={1.6} />
       <directionalLight position={[3, 4, 5]} intensity={2.2} color="#ffffff" />
       <pointLight position={[-3, 1, -2]} intensity={13} color="#83b9ff" />
       <group rotation={[0.03, -0.3, 0.04]}>
         <BrainSurface opacity={opacity} wireframe={wireframe} />
-        {points.length > 0 && <TumorCloud rawPoints={points} pointSize={pointSize} onSelect={onTumorClick} />}
+        {points.length > 0 && (
+          <TumorCloud rawPoints={points} pointSize={pointSize} illustrative={illustrative} onSelect={onTumorClick} />
+        )}
       </group>
       <OrbitControls ref={controlsRef} enableDamping autoRotate={autoRotate} autoRotateSpeed={0.55} minDistance={1.45} maxDistance={5} />
     </>
@@ -178,7 +198,7 @@ export function BrainViewer3D({
 }: BrainViewer3DProps) {
   const controlsRef = useRef<OrbitControlsImpl>(null)
   const [opacity, setOpacity] = useState(0.52)
-  const [pointSize, setPointSize] = useState(0.035)
+  const [pointSize, setPointSize] = useState(illustrative ? 0.055 : 0.035)
   const [wireframe, setWireframe] = useState(false)
   const [autoRotate, setAutoRotate] = useState(illustrative)
   const [showInfo, setShowInfo] = useState(false)
@@ -190,7 +210,7 @@ export function BrainViewer3D({
         <Canvas
           camera={{ position: [2.4, 1.6, 2.7], fov: 43 }}
           dpr={[1, 1.7]}
-          gl={{ alpha: false, antialias: true, preserveDrawingBuffer: true }}
+          gl={{ alpha: illustrative, antialias: true, preserveDrawingBuffer: true }}
         >
           <Scene
             points={cloud}

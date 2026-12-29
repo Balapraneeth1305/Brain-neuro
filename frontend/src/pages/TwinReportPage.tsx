@@ -55,6 +55,21 @@ export function TwinReportPage() {
     )
   }
 
+  if (results.status !== 'completed') {
+    return (
+      <div className="page-narrow">
+        <div className="short-scan-notice" role="status">
+          <LoaderCircle size={18} className="spin" />
+          <div>
+            <strong>Analysis is still {results.status}</strong>
+            <p style={{ margin: '4px 0 0' }}>The full report will be available once segmentation finishes.</p>
+          </div>
+          <Link className="button button-secondary" to={`/twin/analyses/${analysisId}`}>View status</Link>
+        </div>
+      </div>
+    )
+  }
+
   const tumor = (results.tumor_results ?? null) as TumorResultsPayload | null
   const anatomy = (results.anatomy_results ?? null) as AnatomyResultsPayload | null
   const metrics = (results.metrics_vs_ground_truth ?? null) as TumorMetricsReport | null

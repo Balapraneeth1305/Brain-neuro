@@ -1,16 +1,20 @@
-import { Activity, Box, Brain, CircleHelp, Clock3, FileText, LogOut, Upload } from 'lucide-react'
+import { Activity, Box, Brain, CircleHelp, Clock3, FileText, KeyRound, LogOut, Upload } from 'lucide-react'
 import { NavLink, Outlet, Link } from 'react-router-dom'
-import { API_KEY_STORAGE_KEY } from '../api/client'
 import { useApiHealth } from '../hooks/useApiHealth'
 
-export function AppLayout() {
+interface AppLayoutProps {
+  authenticated?: boolean
+  onSignOut?: () => void
+}
+
+export function AppLayout({ authenticated = false, onSignOut }: AppLayoutProps) {
   const { online, error, modelVersion } = useApiHealth()
 
   return (
     <div className="app-shell">
       <header className="topbar">
         <Link className="brand" to="/" aria-label="NeuroTwin-3D home">
-          <span className="brand-mark"><Brain size={23} /></span>
+          <span className="brand-mark"><Brain size={21} /></span>
           <span className="brand-copy">
             <strong>NeuroTwin<span>-3D</span></strong>
             <small>Explainable brain imaging</small>
@@ -18,12 +22,12 @@ export function AppLayout() {
         </Link>
         <nav className="main-nav" aria-label="Main navigation">
           <NavLink to="/" end>Overview</NavLink>
-          <NavLink to="/upload"><Upload size={16} /> Analyze</NavLink>
-          <NavLink to="/twin/upload"><Box size={16} /> 3D Twin</NavLink>
-          <NavLink to="/dashboard"><Activity size={16} /> Workstation</NavLink>
-          <NavLink to="/twin/history"><Clock3 size={16} /> 3D History</NavLink>
-          <NavLink to="/history"><Clock3 size={16} /> History</NavLink>
-          <NavLink to="/report"><FileText size={16} /> Report</NavLink>
+          <NavLink to="/twin/upload"><Box size={15} /> 3D Twin</NavLink>
+          <NavLink to="/upload"><Upload size={15} /> 2D H5</NavLink>
+          <NavLink to="/dashboard"><Activity size={15} /> Workstation</NavLink>
+          <NavLink to="/twin/history"><Clock3 size={15} /> 3D History</NavLink>
+          <NavLink to="/history"><Clock3 size={15} /> History</NavLink>
+          <NavLink to="/report"><FileText size={15} /> Report</NavLink>
         </nav>
         <div className="topbar-actions">
           <div
@@ -34,17 +38,20 @@ export function AppLayout() {
             <span className="status-dot" />
             {online === null ? 'Checking' : online ? 'Online' : 'Offline'}
           </div>
-          <button
-            className="button-logout"
-            type="button"
-            onClick={() => {
-              sessionStorage.removeItem(API_KEY_STORAGE_KEY)
-              window.location.reload()
-            }}
-            aria-label="Sign out"
-          >
-            <LogOut size={16} /> Sign out
-          </button>
+          {authenticated ? (
+            <button
+              className="button-logout"
+              type="button"
+              onClick={onSignOut}
+              aria-label="Sign out"
+            >
+              <LogOut size={15} /> Sign out
+            </button>
+          ) : (
+            <Link className="button-logout" to="/connect">
+              <KeyRound size={15} /> API Key
+            </Link>
+          )}
         </div>
       </header>
 
@@ -60,7 +67,7 @@ export function AppLayout() {
         <div className="footer-inner">
           <div className="footer-brand"><Brain size={19} /><strong>NeuroTwin-3D</strong></div>
           <p>Decision-support tool for research and education. Not a substitute for a clinician.</p>
-          <a href="mailto:" aria-label="About this tool"><CircleHelp size={17} /> About</a>
+          <Link to="/#workflow" aria-label="About this workflow"><CircleHelp size={17} /> About</Link>
         </div>
       </footer>
     </div>

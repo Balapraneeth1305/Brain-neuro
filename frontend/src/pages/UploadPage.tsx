@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { AlertCircle, ArrowRight, Brain, CheckCircle2, FileCheck2, ShieldCheck } from 'lucide-react'
+import { AlertCircle, ArrowRight, Brain, CheckCircle2, ShieldCheck } from 'lucide-react'
 import { Link, useNavigate } from 'react-router-dom'
 import { analyzeSlices, getApiErrorMessage } from '../api/client'
 import { ProcessingSteps } from '../components/ProcessingSteps'
@@ -73,7 +73,7 @@ export function UploadPage() {
           <div className="aside-card">
             <div className="aside-card-title"><Brain size={19} /><h2>What happens next?</h2></div>
             <ol className="upload-checklist">
-              <li><span><FileCheck2 size={16} /></span><div><strong>Validate slice files</strong><small>HDF5 input is sent to your configured API.</small></div></li>
+              <li><span><span className="mini-step">1</span></span><div><strong>Validate slice files</strong><small>HDF5 input is sent to your configured API.</small></div></li>
               <li><span><span className="mini-step">2</span></span><div><strong>Run segmentation</strong><small>The backend predicts the three mask regions.</small></div></li>
               <li><span><span className="mini-step">3</span></span><div><strong>Explore results</strong><small>Review returned slices, heatmaps, and coordinates.</small></div></li>
             </ol>

@@ -128,6 +128,9 @@ export function HistoryPage() {
       {analyses.length === 0 && !loading && !error && (
         <div className="history-empty"><Clock3 size={28} /><strong>No saved analyses yet</strong><p>Completed predictions will appear here.</p></div>
       )}
+      {analyses.length === 0 && !loading && error && (
+        <div className="history-empty"><Clock3 size={28} /><strong>History unavailable while offline</strong><p>Start the FastAPI backend and connect an API key to view saved analyses.</p></div>
+      )}
 
       <div className="history-list">
         {analyses.map((analysis, index) => {

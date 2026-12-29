@@ -73,10 +73,13 @@ apiClient.interceptors.request.use((config) => {
 })
 
 export async function validateApiKey(apiKey: string) {
-  await apiClient.get<AnalysisListResponse>('/analyses', {
+  const { data } = await apiClient.get<AnalysisListResponse>('/analyses', {
     params: { page: 1, page_size: 1 },
     headers: { 'X-API-Key': apiKey },
   })
+  if (typeof data !== 'object' || data === null || !Array.isArray(data.items)) {
+    throw new Error('Backend API returned an unexpected response (HTML instead of JSON). Ensure the FastAPI server is running.')
+  }
 }
 
 export async function getHealth() {
@@ -368,6 +371,9 @@ export function getApiErrorMessage(error: unknown): string {
     const responseData = error.response.data as { status?: unknown; database?: unknown }
     if (status === 503 && typeof responseData?.database === 'string') {
       return `API health is degraded: database status is ${responseData.database}.`
+    }
+    if (status === 502 || status === 504) {
+      return 'Backend API is unreachable (proxy error). Start the FastAPI server on port 8000 and retry.'
     }
     if (status === 401) return 'Authentication required: provide an X-API-Key.'
     if (status === 403) return 'The configured API key is invalid or inactive.'

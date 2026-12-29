@@ -14,6 +14,10 @@ services:
       ANALYSIS_STORAGE_DIR: /var/lib/neurotwin/analyses
       CLEANUP_INPUTS_AFTER_ANALYSIS: ${CLEANUP_INPUTS_AFTER_ANALYSIS:-true}
       MODEL_VERSION: ${MODEL_VERSION:-best_unet_brats.pt}
+      MODEL_3D_PATH: ${MODEL_3D_PATH:-/var/lib/neurotwin/models/brats_3d_unet.pt}
+      MODEL_3D_VERSION: ${MODEL_3D_VERSION:-brats_3d_unet.pt}
+      MODEL_ANATOMY_PATH: ${MODEL_ANATOMY_PATH:-/var/lib/neurotwin/models/anatomical_unet.pt}
+      MODEL_ANATOMY_VERSION: ${MODEL_ANATOMY_VERSION:-anatomical_unet.pt}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       SENTRY_DSN: ${SENTRY_DSN:-}
       SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}

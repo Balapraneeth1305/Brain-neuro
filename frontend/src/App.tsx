@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom'
+import { BrowserRouter, Navigate, Route, Routes, useNavigate } from 'react-router-dom'
 import { API_KEY_STORAGE_KEY } from './api/client'
 import { AppLayout } from './components/AppLayout'
 import { AccessKeyPage } from './pages/AccessKeyPage'
@@ -13,19 +13,42 @@ import { TwinHistoryPage } from './pages/TwinHistoryPage'
 import { TwinReportPage } from './pages/TwinReportPage'
 import { UploadPage } from './pages/UploadPage'
 
+function ConnectRoute({ onAuthenticated }: { onAuthenticated: () => void }) {
+  const navigate = useNavigate()
+  return (
+    <AccessKeyPage
+      onAuthenticated={() => {
+        onAuthenticated()
+        navigate('/', { replace: true })
+      }}
+      onCancel={() => navigate('/')}
+    />
+  )
+}
+
 export default function App() {
   const [authenticated, setAuthenticated] = useState(
     () => Boolean(sessionStorage.getItem(API_KEY_STORAGE_KEY)),
   )
 
-  if (!authenticated) {
-    return <AccessKeyPage onAuthenticated={() => setAuthenticated(true)} />
-  }
-
   return (
     <BrowserRouter>
       <Routes>
-        <Route element={<AppLayout />}>
+        <Route
+          path="/connect"
+          element={<ConnectRoute onAuthenticated={() => setAuthenticated(true)} />}
+        />
+        <Route
+          element={
+            <AppLayout
+              authenticated={authenticated}
+              onSignOut={() => {
+                sessionStorage.removeItem(API_KEY_STORAGE_KEY)
+                setAuthenticated(false)
+              }}
+            />
+          }
+        >
           <Route index element={<LandingPage />} />
           <Route path="upload" element={<UploadPage />} />
           <Route path="dashboard" element={<DashboardPage />} />

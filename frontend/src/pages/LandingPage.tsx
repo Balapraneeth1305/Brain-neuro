@@ -28,7 +28,8 @@ export function LandingPage() {
           <h1>See the scan.<br /><span>Understand the signal.</span></h1>
           <p className="hero-description">An explainable 3D brain tumor digital twin for exploring MRI slices, segmentation regions, and model attention in one clear workspace.</p>
           <div className="hero-actions">
-            <Link to="/upload" className="button button-primary">Upload MRI slices <ArrowRight size={18} /></Link>
+            <Link to="/twin/upload" className="button button-primary">Launch 3D NIfTI Twin <ArrowRight size={18} /></Link>
+            <Link to="/upload" className="button button-secondary">Upload 2D H5 slices</Link>
             <a href="#workflow" className="text-link">Explore the workflow <ArrowDown size={16} /></a>
           </div>
           <div className="hero-assurance"><ShieldCheck size={17} /> Research and education decision support</div>

@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { ArrowDownToLine, CircleHelp, FilePlus2, Layers3, Rotate3D } from 'lucide-react'
-import { Link, Navigate } from 'react-router-dom'
+import { Link } from 'react-router-dom'
 import { BrainViewer3D } from '../components/BrainViewer3D'
 import { ResultsPanel } from '../components/ResultsPanel'
 import { SliceViewer } from '../components/SliceViewer'
@@ -12,7 +12,22 @@ export function DashboardPage() {
   const [currentSliceIndex, setCurrentSliceIndex] = useState(0)
   const slices = useMemo(() => result ? [...result.slices].sort((a, b) => a.slice_index - b.slice_index) : [], [result])
 
-  if (!result) return <Navigate to="/upload" replace />
+  if (!result) {
+    return (
+      <div className="page-narrow">
+        <section className="empty-workspace-card">
+          <Layers3 size={30} />
+          <h1>No active 2D workstation scan</h1>
+          <p>Upload consecutive <code>.h5</code> slices to inspect 2D overlays, or launch the 3D NIfTI Digital Twin pipeline for patient-specific anatomical and tumour meshes.</p>
+          <div className="empty-workspace-actions">
+            <Link className="button button-primary" to="/twin/upload"><Rotate3D size={17} /> Open 3D NIfTI Twin</Link>
+            <Link className="button button-secondary" to="/upload"><FilePlus2 size={17} /> Upload 2D H5 slices</Link>
+            <Link className="button button-secondary" to="/twin/history">3D History</Link>
+          </div>
+        </section>
+      </div>
+    )
+  }
   const currentSlice = slices[Math.min(currentSliceIndex, Math.max(0, slices.length - 1))]
   const firstSlice = slices[0]?.slice_index
   const lastSlice = slices[slices.length - 1]?.slice_index

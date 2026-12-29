@@ -1,6 +1,6 @@
 import { Canvas } from '@react-three/fiber'
 import { GizmoHelper, GizmoViewport, OrbitControls } from '@react-three/drei'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Component, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Eye, EyeOff, RotateCcw, Search } from 'lucide-react'
 import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
@@ -209,6 +209,47 @@ function PatientScene({
   )
 }
 
+interface ViewerErrorBoundaryState {
+  hasError: boolean
+  message: string
+}
+
+class ViewerErrorBoundary extends Component<{ children: ReactNode }, ViewerErrorBoundaryState> {
+  state: ViewerErrorBoundaryState = { hasError: false, message: '' }
+
+  static getDerivedStateFromError(error: unknown): ViewerErrorBoundaryState {
+    return {
+      hasError: true,
+      message: error instanceof Error ? error.message : 'WebGL 3D renderer failed to initialize.',
+    }
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          role="alert"
+          style={{
+            height: '100%',
+            display: 'grid',
+            placeItems: 'center',
+            padding: '24px',
+            color: '#f8fafc',
+            textAlign: 'center',
+            fontSize: '13px',
+          }}
+        >
+          <div>
+            <strong>3D viewer unavailable</strong>
+            <p style={{ color: '#cbd5e1', marginTop: '6px' }}>{this.state.message}</p>
+          </div>
+        </div>
+      )
+    }
+    return this.props.children
+  }
+}
+
 export function PatientBrainViewer3D({
   analysisId,
   manifest: externalManifest = null,
@@ -232,6 +273,7 @@ export function PatientBrainViewer3D({
   const [wireframe, setWireframe] = useState(false)
   const [autoRotate, setAutoRotate] = useState(false)
   const [showAxes, setShowAxes] = useState(true)
+  const [webglLost, setWebglLost] = useState(false)
   const [filterText, setFilterText] = useState('')
   const [categoryFilter, setCategoryFilter] = useState<'all' | 'anatomy' | 'tumor'>('all')
 
@@ -415,27 +457,56 @@ export function PatientBrainViewer3D({
             border: '1px solid rgba(148,163,184,0.2)',
           }}
         >
-          <Canvas
-            camera={{ position: [cameraDistance * 0.75, cameraDistance * 0.45, cameraDistance * 0.9], fov: 40, near: 0.5, far: cameraDistance * 20 }}
-            dpr={[1, 2]}
-            gl={{ antialias: true, preserveDrawingBuffer: true }}
-          >
-            <PatientScene
-              manifest={manifest}
-              geometries={geometries}
-              visibleMap={visibleMap}
-              opacityOverrides={opacityOverrides}
-              selectedId={selectedId}
-              anatomyOpacityScale={anatomyOpacityScale}
-              tumorOpacityScale={tumorOpacityScale}
-              wireframe={wireframe}
-              autoRotate={autoRotate}
-              showAxes={showAxes}
-              onSelect={setSelectedId}
-              onClearSelection={() => setSelectedId(null)}
-              controlsRef={controlsRef}
-            />
-          </Canvas>
+          <ViewerErrorBoundary>
+            <Canvas
+              camera={{ position: [cameraDistance * 0.75, cameraDistance * 0.45, cameraDistance * 0.9], fov: 40, near: 0.5, far: cameraDistance * 20 }}
+              dpr={[1, 2]}
+              gl={{ antialias: true, preserveDrawingBuffer: true }}
+              onCreated={({ gl }) => {
+                gl.domElement.addEventListener('webglcontextlost', (event) => {
+                  event.preventDefault()
+                  setWebglLost(true)
+                })
+                gl.domElement.addEventListener('webglcontextrestored', () => {
+                  setWebglLost(false)
+                })
+              }}
+            >
+              <PatientScene
+                manifest={manifest}
+                geometries={geometries}
+                visibleMap={visibleMap}
+                opacityOverrides={opacityOverrides}
+                selectedId={selectedId}
+                anatomyOpacityScale={anatomyOpacityScale}
+                tumorOpacityScale={tumorOpacityScale}
+                wireframe={wireframe}
+                autoRotate={autoRotate}
+                showAxes={showAxes}
+                onSelect={setSelectedId}
+                onClearSelection={() => setSelectedId(null)}
+                controlsRef={controlsRef}
+              />
+            </Canvas>
+          </ViewerErrorBoundary>
+          {webglLost && (
+            <div
+              role="alert"
+              style={{
+                position: 'absolute',
+                inset: 0,
+                display: 'grid',
+                placeItems: 'center',
+                background: 'rgba(13, 21, 38, 0.92)',
+                color: '#f8fafc',
+                fontSize: '13px',
+                textAlign: 'center',
+                padding: '20px',
+              }}
+            >
+              WebGL rendering context was lost. Refresh or reset the tab to restore the 3D view.
+            </div>
+          )}
 
           {/* Geometry metadata badge */}
           <div

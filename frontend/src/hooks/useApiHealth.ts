@@ -24,13 +24,21 @@ export function useApiHealth(): ApiHealthState {
       try {
         const response = await getHealth()
         if (active) {
+          if (typeof response !== 'object' || response === null || typeof response.status !== 'string') {
+            setHealth({
+              online: false,
+              error: 'Backend API returned an unexpected response instead of JSON health status.',
+              modelVersion: null,
+            })
+            return
+          }
           const online = response.status === 'ok'
           setHealth({
             online,
             error: online
               ? null
-              : `Backend status: ${response.status} (database: ${response.database}).`,
-            modelVersion: response.model_version,
+              : `Backend status: ${response.status} (database: ${response.database ?? 'unknown'}).`,
+            modelVersion: response.model_version ?? null,
           })
         }
       } catch (error) {

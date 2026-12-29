@@ -519,6 +519,11 @@ def create_volumetric_router(
     ) -> dict[str, Any]:
         if db is None:
             raise HTTPException(status_code=503, detail="Database is not configured.")
+        valid_statuses = {"uploaded", "queued", "processing", "completed", "failed"}
+        if task and task not in SUPPORTED_TASKS:
+            raise HTTPException(status_code=400, detail=f"Invalid task filter {task!r}. Choose from {SUPPORTED_TASKS}.")
+        if status and status not in valid_statuses:
+            raise HTTPException(status_code=400, detail=f"Invalid status filter {status!r}.")
         query = select(VolumetricAnalysis).where(VolumetricAnalysis.api_key_id == api_key.id)
         if task:
             query = query.where(VolumetricAnalysis.task == task)

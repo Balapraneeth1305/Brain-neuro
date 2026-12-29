@@ -203,6 +203,20 @@ export function NiftiSliceViewer({ analysisId, tumorMaskUrl, anatomyMaskUrl }: N
         loadedAnatomy = await parseNiftiBuffer(buf)
       }
 
+      if (loadedMri) {
+        const refMask = loadedTumor ?? loadedAnatomy
+        if (
+          refMask &&
+          (loadedMri.dims[0] !== refMask.dims[0] ||
+            loadedMri.dims[1] !== refMask.dims[1] ||
+            loadedMri.dims[2] !== refMask.dims[2])
+        ) {
+          // Never overlay a mask onto an incompatible local MRI grid.
+          loadedMri = null
+          loadedName = ''
+        }
+      }
+
       if (!active) return
       setMri(loadedMri)
       setModalityName(loadedName)

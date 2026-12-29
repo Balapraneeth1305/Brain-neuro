@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react'
 import { ArrowLeft, Download, FileText } from 'lucide-react'
-import { Link, Navigate } from 'react-router-dom'
+import { Link } from 'react-router-dom'
 import { useAnalysisStore } from '../store/analysisStore'
 
 export function ReportPage() {
@@ -12,7 +12,21 @@ export function ReportPage() {
   const slices = useMemo(() => result ? [...result.slices].sort((a, b) => a.slice_index - b.slice_index) : [], [result])
   const keySlice = slices.reduce((best, current) => current.tumor_pixels > (best?.tumor_pixels ?? -1) ? current : best, slices[0])
 
-  if (!result) return <Navigate to="/upload" replace />
+  if (!result) {
+    return (
+      <div className="page-narrow">
+        <section className="empty-workspace-card">
+          <FileText size={30} />
+          <h1>No active 2D analysis report</h1>
+          <p>Run a 2D HDF5 scan analysis to print its summary here, or open a saved 3D volumetric report from 3D History.</p>
+          <div className="empty-workspace-actions">
+            <Link className="button button-primary" to="/twin/history">View 3D reports</Link>
+            <Link className="button button-secondary" to="/upload">Upload 2D H5 slices</Link>
+          </div>
+        </section>
+      </div>
+    )
+  }
 
   return (
     <div className="report-page">
