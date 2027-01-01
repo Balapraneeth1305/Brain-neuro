@@ -2,12 +2,17 @@
 .env.*
 !.env.example
 .venv/
+.runtime/
+frontend/public/research-example/
 __pycache__/
 *.py[cod]
 *.h5
 *.download
 *.log
 .analysis_storage/
+models/*.pt
+models/*.safetensors
+research_checkpoints/
 *.nii
 *.nii.gz
 *.mgh

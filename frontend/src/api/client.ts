@@ -7,6 +7,12 @@ export interface HealthResponse {
   database: string
   device: string
   model_version: string
+  model_3d_available?: boolean
+  model_3d_version?: string | null
+  models_3d?: {
+    tumor_3d?: { available: boolean; configured_path?: string; unavailable_reason?: string | null }
+    anatomy_3d?: { available: boolean; configured_path?: string; unavailable_reason?: string | null }
+  }
   modalities: string[]
   regions: string[]
 }
@@ -25,10 +31,16 @@ export interface PredictionResponse {
   slice_count: number
   tumor_detected: boolean
   confidence: number | null
-  volume_cm3: number
-  volume_breakdown_cm3: Record<string, number>
+  measurement_type: 'pixels' | 'physical'
+  physical_measurements_available: boolean
+  physical_measurements_reason: string | null
+  tumor_pixel_count: number
+  tumor_pixel_breakdown: Record<string, number> | null
+  volume_cm3: number | null
+  volume_breakdown_cm3: Record<string, number> | null
   dice_vs_ground_truth: Record<string, number> | null
   tumor_centroid: [number, number, number] | null
+  tumor_centroid_world: [number, number, number] | null
   tumor_points: [number, number, number][]
   image_size: [number, number]
   modalities: string[]
@@ -43,8 +55,12 @@ export interface AnalysisSummary {
   slice_count: number
   tumor_detected: boolean
   confidence: number | null
-  volume_cm3: number
-  volume_breakdown_cm3: Record<string, number>
+  measurement_type: 'pixels' | 'physical'
+  physical_measurements_available: boolean
+  tumor_pixel_count: number | null
+  tumor_pixel_breakdown: Record<string, number> | null
+  volume_cm3: number | null
+  volume_breakdown_cm3: Record<string, number> | null
   dice_vs_ground_truth: Record<string, number> | null
   tumor_centroid: [number, number, number] | null
   model_version: string
@@ -83,7 +99,7 @@ export async function validateApiKey(apiKey: string) {
 }
 
 export async function getHealth() {
-  const { data } = await apiClient.get<HealthResponse>('/health')
+  const { data } = await apiClient.get<HealthResponse>('/health', { timeout: 8000 })
   return data
 }
 
@@ -117,7 +133,7 @@ export async function deleteAnalysis(id: string) {
   await apiClient.delete(`/analyses/${encodeURIComponent(id)}`)
 }
 
-export type VolumetricTask = 'tumor' | 'anatomy' | 'both'
+export type VolumetricTask = 'tumor' | 'anatomy' | 'both' | 'ich'
 export type VolumetricStatus = 'uploaded' | 'queued' | 'processing' | 'completed' | 'failed'
 
 export interface VolumetricGeometrySummary {
@@ -142,6 +158,7 @@ export interface VolumetricAnalysisSummary {
   tumor_detected: boolean | null
   tumor_volume_cm3: number | null
   detected_structure_count: number | null
+  hemorrhage_volume_cm3?: number | null
   model_versions: Record<string, string>
   warnings: string[]
 }
@@ -150,6 +167,7 @@ export interface VolumetricAnalysisResults extends VolumetricAnalysisSummary {
   geometry_full: Record<string, unknown>
   tumor_results: Record<string, unknown> | null
   anatomy_results: Record<string, unknown> | null
+  ich_results?: { hemorrhage_detected: boolean; volume_cm3: number; volume_mm3: number; voxel_count: number } | null
   metrics_vs_ground_truth: Record<string, unknown> | null
   artifacts: Record<string, string>
   clinical_status: string
@@ -172,6 +190,8 @@ export interface VolumetricModelsStatusResponse {
   models: {
     tumor_3d: VolumetricModelStatus
     anatomy_3d: VolumetricModelStatus
+    ich_ct?: VolumetricModelStatus
+    brain_context?: VolumetricModelStatus
   }
   clinical_status: string
 }
@@ -199,6 +219,8 @@ export interface TumorMetricsReport {
 }
 
 export interface TumorResultsPayload {
+  tumor_subtype?: string | null
+  tumor_subtype_status?: string
   tumor_detected: boolean
   confidence?: number | null
   total_volume_cm3: number
@@ -240,15 +262,17 @@ export async function getVolumetricModelsStatus() {
 }
 
 export async function uploadNiftiScans(
-  files: Partial<Record<'t1' | 't1ce' | 't2' | 'flair' | 'ground_truth', File>>,
+  files: Partial<Record<'t1' | 't1ce' | 't2' | 'flair' | 'ct' | 'ground_truth', File>>,
   patientRef?: string,
   onUploadProgress?: (percent: number) => void,
+  ctHuConfirmed = false,
 ) {
   const body = new FormData()
   Object.entries(files).forEach(([field, file]) => {
     if (file) body.append(field, file)
   })
   if (patientRef?.trim()) body.append('patient_ref', patientRef.trim())
+  if (files.ct) body.append('ct_hu_confirmed', String(ctHuConfirmed))
   const { data } = await apiClient.post<VolumetricAnalysisSummary>('/api/v1/uploads', body, {
     onUploadProgress: (event) => {
       if (event.total) onUploadProgress?.(Math.round((event.loaded / event.total) * 100))
@@ -298,7 +322,7 @@ export async function deleteVolumetricAnalysis(analysisId: string) {
 
 export interface SceneStructure {
   id: string
-  category: 'anatomy' | 'tumor'
+  category: 'anatomy' | 'tumor' | 'hemorrhage'
   label_id: number
   name: string
   hemisphere: string
@@ -360,9 +384,10 @@ export function getApiErrorMessage(error: unknown): string {
   if (axios.isAxiosError<{ detail?: string; message?: string }>(error)) {
     if (!error.response) {
       if (error.code === 'ECONNABORTED') {
-        return 'Request timed out after 60 minutes. Check the backend and retry.'
+        const seconds = Math.round((error.config?.timeout ?? 0) / 1000)
+        return `Request timed out${seconds ? ` after ${seconds} seconds` : ''}. Check the backend and retry.`
       }
-      return `Network error: ${error.message || 'the backend could not be reached'}. Check that the API is running and the URL is correct.`
+      return `Backend unreachable: ${error.message || 'no response was received'}. Start the FastAPI server or verify VITE_API_URL and VITE_DEV_PROXY_TARGET.`
     }
 
     const status = error.response.status

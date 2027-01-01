@@ -1,6 +1,8 @@
 import { ArrowDown, ArrowRight, Brain, ChartNoAxesCombined, CircleAlert, Eye, Layers3, ScanLine, ShieldCheck, TimerReset } from 'lucide-react'
 import { Link } from 'react-router-dom'
-import { BrainViewer3D } from '../components/BrainViewer3D'
+import { lazy, Suspense } from 'react'
+
+const BrainViewer3D = lazy(() => import('../components/BrainViewer3D').then(m => ({ default: m.BrainViewer3D })))
 
 const problems = [
   { icon: ScanLine, title: 'Manual slice reading', text: 'Reviewing a long stack of MRI slices can be slow and demanding.' },
@@ -10,8 +12,8 @@ const problems = [
 ]
 
 const pipeline = [
-  ['01', 'MRI Input', 'Upload HDF5 MRI slices'],
-  ['02', 'Preprocessing', 'Prepare four modalities'],
+  ['01', 'MRI Input', 'Upload NIfTI MRI volumes'],
+  ['02', 'Preprocessing', 'Prepare co-registered modalities'],
   ['03', 'Segmentation', 'Map predicted regions'],
   ['04', '3D Reconstruction', 'Place points in scan space'],
   ['05', 'Volume Analysis', 'Summarize segmented volume'],
@@ -36,7 +38,9 @@ export function LandingPage() {
         </div>
         <div className="hero-visual">
           <div className="hero-visual-glow" />
-          <BrainViewer3D illustrative className="hero-brain" />
+          <Suspense fallback={<div className="hero-brain" aria-label="Loading illustration" />}>
+            <BrainViewer3D illustrative className="hero-brain" />
+          </Suspense>
           <div className="hero-scan-card">
             <span className="scan-card-icon"><Brain size={17} /></span>
             <div><strong>Spatial MRI view</strong><small>Interactive 3D exploration</small></div>
@@ -75,7 +79,7 @@ export function LandingPage() {
         <div className="section-heading">
           <span className="eyebrow">FROM MRI TO INSIGHT</span>
           <h2>A connected analysis workflow.</h2>
-          <p>Move from uploaded H5 slices to a browsable 3D view, using results returned by the connected backend.</p>
+          <p>Move from co-registered MRI volumes to a browsable 3D view using the configured segmentation models.</p>
         </div>
         <div className="pipeline-grid">
           {pipeline.map(([number, title, description], index) => (
@@ -92,8 +96,8 @@ export function LandingPage() {
 
       <section className="cta-banner">
         <div className="cta-symbol"><Brain size={25} /></div>
-        <div><span className="eyebrow">READY TO EXPLORE?</span><h2>Bring your MRI slices into focus.</h2><p>Upload consecutive H5 slices to begin an analysis with the configured NeuroTwin API.</p></div>
-        <Link to="/upload" className="button button-primary">Upload MRI slices <ArrowRight size={18} /></Link>
+        <div><span className="eyebrow">READY TO EXPLORE?</span><h2>Bring your MRI volumes into focus.</h2><p>Upload co-registered NIfTI volumes to begin a 3D segmentation analysis.</p></div>
+        <Link to="/twin/upload" className="button button-primary">Upload MRI volumes <ArrowRight size={18} /></Link>
       </section>
     </div>
   )

@@ -9,3 +9,9 @@ Copy-Item .env.example .env.local
 npm install
 npm run dev
 ```
+
+For the automated local Vite proxy integration check:
+
+```powershell
+node tests/localProxyIntegration.test.ts
+```

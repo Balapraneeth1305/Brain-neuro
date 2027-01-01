@@ -8,7 +8,7 @@ interface AppLayoutProps {
 }
 
 export function AppLayout({ authenticated = false, onSignOut }: AppLayoutProps) {
-  const { online, error, modelVersion } = useApiHealth()
+  const { online, error, modelVersion, databaseStatus, missingModels } = useApiHealth()
 
   return (
     <div className="app-shell">
@@ -57,7 +57,15 @@ export function AppLayout({ authenticated = false, onSignOut }: AppLayoutProps) 
 
       {online === false && error && (
         <div className="api-error-banner" role="status">
-          <strong>Backend unavailable</strong>
+          <strong>{
+            databaseStatus === 'not_configured'
+              ? 'Database not configured'
+              : databaseStatus === 'unavailable'
+                ? 'Database unavailable'
+                : missingModels.length > 0
+                  ? 'Model checkpoint unavailable'
+                  : 'Backend unreachable'
+          }</strong>
           <span>{error}</span>
         </div>
       )}

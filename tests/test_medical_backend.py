@@ -1,6 +1,8 @@
 import hashlib
 import io
 import uuid
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from pathlib import Path
 from typing import Any
 
@@ -351,3 +353,72 @@ def test_single_step_wait_mode_and_validation_rejections(backend, tmp_path: Path
     assert sync_resp.status_code == 200, sync_resp.text
     assert sync_resp.json()["status"] == "completed"
     assert sync_resp.json()["anatomy_results"]["detected_structure_count"] == 1
+
+
+def test_legacy_pixel_measurement_summary_has_no_physical_values() -> None:
+    from models import legacy_measurement_summary
+
+    analysis = SimpleNamespace(
+        id=uuid.uuid4(),
+        created_at=datetime.now(timezone.utc),
+        patient_ref="anon-pixels",
+        slice_count=3,
+        tumor_detected=True,
+        confidence=0.75,
+        measurement_type="pixels",
+        physical_measurements_available=False,
+        volume_cm3=0.0,
+        volume_breakdown={"Necrotic core": 12, "Edema": 20, "Enhancing": 8},
+        dice=None,
+        tumor_centroid=None,
+        model_version="test-2d",
+    )
+    summary = legacy_measurement_summary(analysis)
+
+    assert summary["measurement_type"] == "pixels"
+    assert summary["physical_measurements_available"] is False
+    assert summary["tumor_pixel_count"] == 40
+    assert summary["tumor_pixel_breakdown"]["Edema"] == 20
+    assert summary["volume_cm3"] is None
+    assert summary["volume_breakdown_cm3"] is None
+
+
+def test_ct_upload_to_scene_and_results(backend, tmp_path, monkeypatch):
+    import segmentation_service as service
+    import instance_ct_segmentation as ct_model
+
+    client, _, _ = backend
+    checkpoint = tmp_path / "test-checkpoint.pt"
+    checkpoint.touch()
+    monkeypatch.setattr(service, "MODEL_ICH_PATH", checkpoint)
+    config = {
+        "preprocessing": {"target_spacing_mm": [0.45, 0.45, 5.0],
+                          "window": {"center_hu": 40, "width_hu": 80}},
+        "label_metadata": {"threshold": 0.5}, "training": {"patch_size": [16, 16, 16]},
+    }
+    monkeypatch.setattr(service, "_load_ich_model", lambda: (None, config, "cpu"))
+
+    def predict(model, volume, patch, device, threshold):
+        mask = np.zeros(volume.shape, dtype=np.uint8)
+        mask[2:7, 2:7, 1:4] = 1
+        return mask.astype(np.float32), mask
+
+    monkeypatch.setattr(ct_model, "predict_volume", predict)
+    affine = np.diag([0.45, 0.45, 5.0, 1.0])
+    scan = np.full((12, 12, 6), 40, dtype=np.float32)
+    scan[0, 0, 0], scan[0, 0, 1] = -1000, 100
+    payload = _make_nifti_bytes(scan, affine, tmp_path=tmp_path)
+    headers = {"X-API-Key": "key-a"}
+    missing = client.post("/api/v1/uploads", headers=headers, files={"ct": ("ct.nii.gz", payload)})
+    assert missing.status_code == 400
+    response = client.post("/api/v1/analyze-nifti?wait=true", headers=headers,
+                           data={"task": "ich", "ct_hu_confirmed": "true"},
+                           files={"ct": ("ct.nii.gz", payload)})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["ich_results"]["volume_cm3"] > 0
+    scene = client.get(f"/api/v1/analyses/{result['analysis_id']}/scene", headers=headers)
+    assert scene.status_code == 200
+    assert scene.json()["structures"][0]["category"] == "hemorrhage"
+    mesh = client.get(scene.json()["structures"][0]["mesh_url"], headers=headers)
+    assert mesh.status_code == 200 and mesh.content[:4] == b"glTF"

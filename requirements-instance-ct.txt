@@ -1,0 +1,7 @@
+# Install a PyTorch build matching the selected hardware before this file.
+# CPU installations may use requirements.txt; CUDA users should use the
+# official PyTorch selector and avoid the CPU-only torch pin in requirements.txt.
+numpy==2.2.4
+scipy==1.15.2
+nibabel==5.3.2
+monai==1.4.0

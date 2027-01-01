@@ -14,6 +14,8 @@ IGNORE_INDEX = 255
 SPACING_MM = (1.0, 1.0, 1.0)
 MODEL_CHANNELS = (16, 32, 64, 128)
 MODEL_STRIDES = (2, 2, 2)
+MODEL_NUM_RES_UNITS = 2
+FOREGROUND_PATCH_PROBABILITY = 0.75
 
 # FreeSurfer aseg IDs; output labels retain these IDs rather than inventing a
 # new anatomical label vocabulary.
@@ -47,6 +49,43 @@ STRUCTURE_LABELS = {
 }
 LABEL_IDS = tuple(STRUCTURE_LABELS)
 LABEL_TO_CLASS = {label_id: class_id for class_id, label_id in enumerate(LABEL_IDS)}
+LEFT_RIGHT_CLASS_PAIRS = tuple(
+    (LABEL_TO_CLASS[left], LABEL_TO_CLASS[right])
+    for left, right in (
+        (2, 41),
+        (3, 42),
+        (4, 43),
+        (7, 46),
+        (8, 47),
+        (10, 49),
+        (11, 50),
+        (12, 51),
+        (13, 52),
+        (17, 53),
+        (18, 54),
+        (26, 58),
+    )
+)
+MIND_BOGGLE_DKT31_LABEL_IDS = frozenset(
+    {
+        1002, 1003, *range(1005, 1032), 1034, 1035,
+        2002, 2003, *range(2005, 2032), 2034, 2035,
+    }
+)
+OASIS_TRT20_LABEL_IDS = frozenset(
+    {
+        0, 4, 5, 6, 7, *range(10, 19), 24, 26, 28, 30,
+        43, 44, 45, 46, *range(49, 55), 58, 60, 91, 92,
+        630, 631, 632, 1002, 1003, *range(1005, 1032), 1034, 1035,
+        2002, 2003, *range(2005, 2032), 2034, 2035,
+    }
+)
+SOURCE_LABEL_SCHEMAS = {
+    "mindboggle101_dkt31_aseg": (
+        frozenset(LABEL_IDS) | OASIS_TRT20_LABEL_IDS | MIND_BOGGLE_DKT31_LABEL_IDS
+    ),
+    "oasis_trt20_dkt31_cma": OASIS_TRT20_LABEL_IDS,
+}
 
 
 class AnatomicalDataError(ValueError):
@@ -67,6 +106,44 @@ def map_anatomical_labels(labels: np.ndarray) -> np.ndarray:
     for label_id, class_id in LABEL_TO_CLASS.items():
         mapped[rounded == label_id] = class_id
     return mapped
+
+
+def audit_anatomical_label_ids(labels: np.ndarray, schema: str) -> dict[str, Any]:
+    """Report supported, known-excluded, and unknown source IDs without remapping the source array."""
+    values = np.asarray(labels)
+    if values.ndim != 3:
+        raise AnatomicalDataError(f"Segmentation must be 3D, got shape {values.shape}.")
+    if not np.isfinite(values).all() or not np.allclose(values, np.rint(values), atol=1e-5, rtol=0):
+        raise AnatomicalDataError("Segmentation labels must contain finite integer values.")
+    rounded = np.rint(values).astype(np.int64)
+    if np.any(rounded < 0):
+        raise AnatomicalDataError("Segmentation labels cannot be negative.")
+    known_ids = SOURCE_LABEL_SCHEMAS.get(schema)
+    if known_ids is None:
+        raise AnatomicalDataError(f"Unsupported anatomical source label schema: {schema!r}.")
+
+    label_ids, counts = np.unique(rounded, return_counts=True)
+    observed = {int(label_id) for label_id in label_ids}
+    supported = sorted(observed & set(LABEL_IDS))
+    excluded = sorted((observed & known_ids) - set(LABEL_IDS))
+    unknown = sorted(observed - known_ids)
+    return {
+        "schema": schema,
+        "source_label_voxel_counts": {
+            str(int(label_id)): int(count)
+            for label_id, count in zip(label_ids, counts)
+        },
+        "supported_label_mapping": [
+            {
+                "source_label_id": label_id,
+                "application_class_index": LABEL_TO_CLASS[label_id],
+                "name": STRUCTURE_LABELS[label_id],
+            }
+            for label_id in supported
+        ],
+        "known_excluded_label_ids": excluded,
+        "unknown_label_ids": unknown,
+    }
 
 
 def normalize_mri(volume: np.ndarray) -> np.ndarray:
@@ -476,7 +553,7 @@ def build_monai_model():
         out_channels=len(LABEL_IDS),
         channels=MODEL_CHANNELS,
         strides=MODEL_STRIDES,
-        num_res_units=2,
+        num_res_units=MODEL_NUM_RES_UNITS,
     )
 
 
@@ -506,29 +583,60 @@ def _pad_and_crop(image: np.ndarray, labels: np.ndarray, patch_size: tuple[int, 
     padding = [(0, max(0, patch_size[axis] - image.shape[axis])) for axis in range(3)]
     image = np.pad(image, padding, mode="constant")
     labels = np.pad(labels, padding, mode="constant", constant_values=IGNORE_INDEX)
-    crop_slices = None
-    for _ in range(32):
-        starts = [int(rng.integers(0, image.shape[axis] - patch_size[axis] + 1)) for axis in range(3)]
-        candidate = tuple(slice(starts[axis], starts[axis] + patch_size[axis]) for axis in range(3))
-        if np.any(labels[candidate] != IGNORE_INDEX):
-            crop_slices = candidate
-            break
-    if crop_slices is None:
-        supervised = np.argwhere(labels != IGNORE_INDEX)
-        if not len(supervised):
-            raise AnatomicalDataError("Segmentation has no supervised background or target voxels.")
-        center = supervised[int(rng.integers(len(supervised)))]
+    foreground_coordinates = np.empty((0, 3), dtype=np.int64)
+    if rng.random() < FOREGROUND_PATCH_PROBABILITY:
+        foreground_coordinates = np.argwhere((labels > 0) & (labels != IGNORE_INDEX))
+    if len(foreground_coordinates):
+        center = foreground_coordinates[int(rng.integers(len(foreground_coordinates)))]
         starts = [
             min(max(int(center[axis]) - patch_size[axis] // 2, 0), image.shape[axis] - patch_size[axis])
             for axis in range(3)
         ]
-        crop_slices = tuple(slice(starts[axis], starts[axis] + patch_size[axis]) for axis in range(3))
-    cropped_image = image[crop_slices]
-    cropped_labels = labels[crop_slices]
+    else:
+        starts = []
+        for _ in range(32):
+            candidate_starts = [
+                int(rng.integers(0, image.shape[axis] - patch_size[axis] + 1))
+                for axis in range(3)
+            ]
+            candidate = tuple(
+                slice(candidate_starts[axis], candidate_starts[axis] + patch_size[axis])
+                for axis in range(3)
+            )
+            if np.any(labels[candidate] != IGNORE_INDEX):
+                starts = candidate_starts
+                break
+        if not starts:
+            supervised_coordinates = np.argwhere(labels != IGNORE_INDEX)
+            if not len(supervised_coordinates):
+                raise AnatomicalDataError("Segmentation has no supervised background or target voxels.")
+            if not len(foreground_coordinates):
+                foreground_coordinates = np.argwhere((labels > 0) & (labels != IGNORE_INDEX))
+            center_candidates = foreground_coordinates if len(foreground_coordinates) else supervised_coordinates
+            center = center_candidates[int(rng.integers(len(center_candidates)))]
+            starts = [
+                min(max(int(center[axis]) - patch_size[axis] // 2, 0), image.shape[axis] - patch_size[axis])
+                for axis in range(3)
+            ]
+    crop_slices = tuple(slice(starts[axis], starts[axis] + patch_size[axis]) for axis in range(3))
+    cropped_image = image[crop_slices].copy()
+    cropped_labels = labels[crop_slices].copy()
     for axis in range(3):
         if rng.random() < 0.5:
             cropped_image = np.flip(cropped_image, axis=axis)
             cropped_labels = np.flip(cropped_labels, axis=axis)
+            if axis == 0:
+                original_labels = cropped_labels.copy()
+                for left_class, right_class in LEFT_RIGHT_CLASS_PAIRS:
+                    cropped_labels[original_labels == left_class] = right_class
+                    cropped_labels[original_labels == right_class] = left_class
+    if rng.random() < 0.5:
+        foreground = cropped_image != 0
+        if foreground.any():
+            cropped_image[foreground] = (
+                cropped_image[foreground] * float(rng.uniform(0.9, 1.1))
+                + float(rng.uniform(-0.1, 0.1))
+            )
     return np.ascontiguousarray(cropped_image), np.ascontiguousarray(cropped_labels)
 
 
@@ -557,6 +665,7 @@ def make_training_dataset(
             self.records = records
             self.patch_size = patch_size
             self.patches_per_volume = patches_per_volume
+            self.epoch = 0
 
         def __len__(self) -> int:
             return len(self.records) * self.patches_per_volume
@@ -574,7 +683,9 @@ def make_training_dataset(
                 )
             worker = torch.utils.data.get_worker_info()
             worker_seed = int(worker.seed) if worker else seed
-            rng = np.random.default_rng(np.random.SeedSequence((seed, index, worker_seed)))
+            rng = np.random.default_rng(
+                np.random.SeedSequence((seed, self.epoch, index, worker_seed))
+            )
             image, labels = _pad_and_crop(image, labels, self.patch_size, rng)
             return torch.from_numpy(image[None]), torch.from_numpy(labels.astype(np.int64))
 

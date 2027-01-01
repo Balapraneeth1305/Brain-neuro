@@ -6,10 +6,17 @@ import * as THREE from 'three'
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js'
 import type { ThreeEvent } from '@react-three/fiber'
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib'
+import { NiftiSliceViewer } from './NiftiSliceViewer'
+import {
+  getPatientCameraDistance,
+  getSceneSpan,
+  validatePatientSceneManifest,
+} from '../utils/patientSceneUtils'
 import {
   fetchArtifactArrayBuffer,
   getApiErrorMessage,
   getVolumetricScene,
+  getVolumetricResults,
   type SceneManifest,
   type SceneStructure,
 } from '../api/client'
@@ -27,6 +34,18 @@ interface PatientBrainViewer3DProps {
 type LoadedGeometryMap = Record<string, THREE.BufferGeometry>
 
 const LOAD_CONCURRENCY = 4
+
+function isWebGlAvailable(): boolean {
+  try {
+    const canvas = document.createElement('canvas')
+    return Boolean(
+      window.WebGLRenderingContext &&
+      (canvas.getContext('webgl2') || canvas.getContext('webgl')),
+    )
+  } catch {
+    return false
+  }
+}
 
 function parseGlbFirstGeometry(loader: GLTFLoader, buffer: ArrayBuffer): Promise<THREE.BufferGeometry> {
   return new Promise((resolve, reject) => {
@@ -74,7 +93,7 @@ function StructureMesh({
   wireframe: boolean
   onSelect: (id: string) => void
 }) {
-  const isTumor = structure.category === 'tumor'
+  const isTumor = structure.category !== 'anatomy'
   const effectiveOpacity = selected ? Math.max(opacity, isTumor ? 0.96 : 0.88) : dimmed ? opacity * 0.28 : opacity
   const transparent = effectiveOpacity < 0.999
 
@@ -136,14 +155,8 @@ function PatientScene({
   // Exact rigid translation into shared scene center (1 unit = 1 mm; ZERO scaling/stretching).
   const [cx, cy, cz] = manifest.center_ras_mm
   const span = useMemo(() => {
-    const { min, max } = manifest.bounding_box_ras_mm
-    return Math.max(
-      max[0] - min[0],
-      max[1] - min[1],
-      max[2] - min[2],
-      20,
-    )
-  }, [manifest.bounding_box_ras_mm])
+    return getSceneSpan(manifest)
+  }, [manifest])
 
   return (
     <>
@@ -169,7 +182,7 @@ function PatientScene({
             if (!geometry || visibleMap[structure.id] === false) return null
             const baseOpacity = opacityOverrides[structure.id] ?? structure.default_opacity
             const scaledOpacity =
-              structure.category === 'tumor'
+              structure.category !== 'anatomy'
                 ? Math.min(1, baseOpacity * tumorOpacityScale)
                 : Math.min(1, baseOpacity * anatomyOpacityScale)
             return (
@@ -274,21 +287,35 @@ export function PatientBrainViewer3D({
   const [autoRotate, setAutoRotate] = useState(false)
   const [showAxes, setShowAxes] = useState(true)
   const [webglLost, setWebglLost] = useState(false)
+  const [webglAvailable] = useState(isWebGlAvailable)
+  const [tumorMaskUrl, setTumorMaskUrl] = useState<string | undefined>()
+  const [anatomyMaskUrl, setAnatomyMaskUrl] = useState<string | undefined>()
   const [filterText, setFilterText] = useState('')
-  const [categoryFilter, setCategoryFilter] = useState<'all' | 'anatomy' | 'tumor'>('all')
+  const [categoryFilter, setCategoryFilter] = useState<'all' | 'anatomy' | 'tumor' | 'hemorrhage'>('all')
 
   // Sync external manifest if supplied.
   useEffect(() => {
     if (externalManifest) {
+      const manifestError = validatePatientSceneManifest(externalManifest, analysisId)
+      if (manifestError) {
+        setManifest(null)
+        setError(manifestError)
+        return
+      }
       setManifest(externalManifest)
       setError(null)
+      setGeometries({})
+      setLoadedCount(0)
     }
-  }, [externalManifest])
+  }, [externalManifest, analysisId])
 
   // Fetch scene manifest from backend when only analysisId is provided.
   useEffect(() => {
     if (externalManifest || !analysisId) return
     let cancelled = false
+    setManifest(null)
+    setGeometries({})
+    setLoadedCount(0)
     setLoadingManifest(true)
     setError(null)
     getVolumetricScene(analysisId)
@@ -305,6 +332,27 @@ export function PatientBrainViewer3D({
       cancelled = true
     }
   }, [analysisId, externalManifest])
+
+  useEffect(() => {
+    if (!analysisId) {
+      setTumorMaskUrl(undefined)
+      setAnatomyMaskUrl(undefined)
+      return
+    }
+    const controller = new AbortController()
+    setTumorMaskUrl(undefined)
+    setAnatomyMaskUrl(undefined)
+    getVolumetricResults(analysisId)
+      .then((data) => {
+        if (controller.signal.aborted) return
+        setTumorMaskUrl(data.artifacts.tumor_mask)
+        setAnatomyMaskUrl(data.artifacts.anatomy_mask)
+      })
+      .catch(() => {
+        // Slice fallback still works with locally cached MRI if mask fetch is unavailable.
+      })
+    return () => controller.abort()
+  }, [analysisId])
 
   // Progressive concurrent GLB mesh loading with tumor-first priority and GPU disposal.
   useEffect(() => {
@@ -327,6 +375,7 @@ export function PatientBrainViewer3D({
     // Prioritize tumour structures so lesion renders first.
     const queue = [
       ...manifest.structures.filter((s) => s.category === 'tumor'),
+      ...manifest.structures.filter((s) => s.category === 'hemorrhage'),
       ...manifest.structures.filter((s) => s.category === 'anatomy'),
     ]
     let nextIndex = 0
@@ -375,10 +424,7 @@ export function PatientBrainViewer3D({
   }, [manifest, loadMeshBuffer])
 
   const cameraDistance = useMemo(() => {
-    if (!manifest) return 220
-    const { min, max } = manifest.bounding_box_ras_mm
-    const span = Math.max(max[0] - min[0], max[1] - min[1], max[2] - min[2], 20)
-    return span * 1.9
+    return manifest ? getPatientCameraDistance(manifest) : 220
   }, [manifest])
 
   const selectedStructure = useMemo(
@@ -403,7 +449,7 @@ export function PatientBrainViewer3D({
   }, [])
 
   const setCategoryVisibility = useCallback(
-    (category: 'anatomy' | 'tumor', visible: boolean) => {
+    (category: 'anatomy' | 'tumor' | 'hemorrhage', visible: boolean) => {
       if (!manifest) return
       setVisibleMap((prev) => {
         const next = { ...prev }
@@ -431,6 +477,38 @@ export function PatientBrainViewer3D({
       <div className={`patient-brain-viewer ${className}`}>
         <div className="patient-viewer-empty">
           {error ?? 'No patient-specific 3D reconstruction available yet. Upload and analyze a 3D NIfTI scan.'}
+        </div>
+      </div>
+    )
+  }
+
+  if (!webglAvailable) {
+    return (
+      <div className={`patient-brain-viewer ${className}`}>
+        <div className="patient-viewer-empty" role="status">
+          <strong>Patient-specific 3D preview unavailable</strong>
+          <p>WebGL is unavailable in this browser. No illustrative landing-page graphic is being substituted.</p>
+          {analysisId && (
+            <NiftiSliceViewer
+              analysisId={analysisId}
+              tumorMaskUrl={tumorMaskUrl}
+              anatomyMaskUrl={anatomyMaskUrl}
+            />
+          )}
+        </div>
+      </div>
+    )
+  }
+
+  if (manifest.structures.length === 0) {
+    return (
+      <div className={`patient-brain-viewer ${className}`}>
+        <div className="patient-viewer-empty" role="status">
+          <strong>No reconstructed structures returned</strong>
+          <p>The current analysis completed without generated tumor or anatomy meshes. No 3D illustration will be shown.</p>
+          {analysisId && (
+            <NiftiSliceViewer analysisId={analysisId} />
+          )}
         </div>
       </div>
     )
@@ -504,7 +582,17 @@ export function PatientBrainViewer3D({
                 padding: '20px',
               }}
             >
-              WebGL rendering context was lost. Refresh or reset the tab to restore the 3D view.
+              <div>
+                <strong>WebGL rendering context was lost</strong>
+                <p>Refresh or reset the tab to restore the 3D view.</p>
+                {analysisId && (
+                  <NiftiSliceViewer
+                    analysisId={analysisId}
+                    tumorMaskUrl={tumorMaskUrl}
+                    anatomyMaskUrl={anatomyMaskUrl}
+                  />
+                )}
+              </div>
             </div>
           )}
 
@@ -543,6 +631,27 @@ export function PatientBrainViewer3D({
             </div>
           )}
 
+          {loadedCount === totalStructures && Object.keys(geometries).length === 0 && (
+            <div
+              role="status"
+              style={{
+                position: 'absolute',
+                inset: 0,
+                display: 'grid',
+                placeItems: 'center',
+                background: 'rgba(13, 21, 38, 0.92)',
+                color: '#f8fafc',
+                textAlign: 'center',
+                padding: '20px',
+              }}
+            >
+              <div>
+                <strong>No patient meshes could be loaded</strong>
+                <p>The current analysis manifest is available, but no generated mask mesh was returned.</p>
+              </div>
+            </div>
+          )}
+
           {error && (
             <div
               style={{
@@ -572,8 +681,8 @@ export function PatientBrainViewer3D({
             fontSize: '12px',
             padding: '8px 12px',
             borderRadius: '10px',
-            background: '#f8fafc',
-            border: '1px solid #e2e8f0',
+            background: 'var(--surface)',
+            border: '1px solid var(--line)',
           }}
         >
           <label style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -620,7 +729,7 @@ export function PatientBrainViewer3D({
           </button>
         </div>
 
-        <p style={{ margin: 0, fontSize: '11px', color: '#64748b' }}>
+        <p style={{ margin: 0, fontSize: '11px', color: 'var(--muted)' }}>
           {manifest.clinical_status} ({manifest.total_vertices.toLocaleString()} vertices ·{' '}
           {manifest.total_faces.toLocaleString()} triangles)
         </p>
@@ -633,10 +742,10 @@ export function PatientBrainViewer3D({
           flexDirection: 'column',
           gap: '10px',
           maxHeight: '610px',
-          border: '1px solid #e2e8f0',
+          border: '1px solid var(--line)',
           borderRadius: '12px',
           padding: '12px',
-          background: '#ffffff',
+          background: 'var(--surface)',
         }}
       >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
@@ -653,7 +762,7 @@ export function PatientBrainViewer3D({
             style={{
               padding: '10px',
               borderRadius: '8px',
-              background: '#f1f5f9',
+              background: '#202e43',
               borderLeft: `4px solid ${selectedStructure.color}`,
               fontSize: '12px',
             }}
@@ -662,8 +771,8 @@ export function PatientBrainViewer3D({
               <strong>{selectedStructure.name}</strong>
               <button type="button" onClick={() => setSelectedId(null)} aria-label="Clear selection">×</button>
             </div>
-            <div style={{ color: '#475569', marginTop: '4px', lineHeight: 1.5 }}>
-              <div>Category: <b>{selectedStructure.category === 'tumor' ? 'Tumour' : 'Anatomy'}</b> (ID {selectedStructure.label_id})</div>
+            <div style={{ color: 'var(--muted)', marginTop: '4px', lineHeight: 1.5 }}>
+              <div>Category: <b>{selectedStructure.category === 'tumor' ? 'Tumour' : selectedStructure.category === 'hemorrhage' ? 'Haemorrhage' : 'Anatomy'}</b> (ID {selectedStructure.label_id})</div>
               <div>Volume: <b>{selectedStructure.volume_cm3.toFixed(3)} cm³</b> ({selectedStructure.volume_mm3.toFixed(1)} mm³)</div>
               <div>Surface area: <b>{selectedStructure.surface_area_mm2.toFixed(1)} mm²</b></div>
               <div>Voxels: <b>{selectedStructure.voxel_count.toLocaleString()}</b></div>
@@ -703,18 +812,19 @@ export function PatientBrainViewer3D({
                 padding: '5px 8px 5px 26px',
                 fontSize: '12px',
                 borderRadius: '6px',
-                border: '1px solid #cbd5e1',
+                border: '1px solid var(--line)',
               }}
             />
           </div>
           <select
             value={categoryFilter}
-            onChange={(e) => setCategoryFilter(e.target.value as 'all' | 'anatomy' | 'tumor')}
+            onChange={(e) => setCategoryFilter(e.target.value as 'all' | 'anatomy' | 'tumor' | 'hemorrhage')}
             aria-label="Filter category"
             style={{ fontSize: '12px', borderRadius: '6px', border: '1px solid #cbd5e1' }}
           >
             <option value="all">All</option>
             <option value="tumor">Tumour</option>
+            <option value="hemorrhage">Haemorrhage</option>
             <option value="anatomy">Anatomy</option>
           </select>
         </div>
@@ -736,7 +846,7 @@ export function PatientBrainViewer3D({
                   borderRadius: '6px',
                   cursor: 'pointer',
                   fontSize: '12px',
-                  background: isSelected ? '#e0f2fe' : s.category === 'tumor' ? '#fff1f2' : 'transparent',
+                  background: isSelected ? '#203a60' : s.category === 'tumor' ? '#35212c' : 'transparent',
                   border: isSelected ? '1px solid #0284c7' : '1px solid transparent',
                 }}
               >
@@ -752,7 +862,7 @@ export function PatientBrainViewer3D({
                 <span style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                   {s.name}
                 </span>
-                <span style={{ color: '#64748b', fontSize: '11px' }}>{s.volume_cm3.toFixed(2)}</span>
+                <span style={{ color: 'var(--muted)', fontSize: '11px' }}>{s.volume_cm3.toFixed(2)}</span>
                 <button
                   type="button"
                   onClick={(e) => {
@@ -760,7 +870,7 @@ export function PatientBrainViewer3D({
                     toggleStructure(s.id)
                   }}
                   aria-label={isVisible ? `Hide ${s.name}` : `Show ${s.name}`}
-                  style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', color: '#475569' }}
+                  style={{ background: 'none', border: 'none', padding: 0, cursor: 'pointer', color: 'var(--muted)' }}
                 >
                   {isVisible ? <Eye size={14} /> : <EyeOff size={14} />}
                 </button>

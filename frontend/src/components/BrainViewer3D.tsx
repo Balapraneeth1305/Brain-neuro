@@ -16,7 +16,7 @@ const regionColors = {
 
 interface BrainViewer3DProps {
   points?: PredictionResponse['tumor_points']
-  volume?: number
+  volume?: number | null
   confidence?: number | null
   illustrative?: boolean
   className?: string
@@ -174,7 +174,7 @@ function Scene({
 
   return (
     <>
-      {!illustrative && <color attach="background" args={['#f5f9ff']} />}
+      {!illustrative && <color attach="background" args={['#101827']} />}
       <ambientLight intensity={1.6} />
       <directionalLight position={[3, 4, 5]} intensity={2.2} color="#ffffff" />
       <pointLight position={[-3, 1, -2]} intensity={13} color="#83b9ff" />
@@ -230,7 +230,7 @@ export function BrainViewer3D({
             <button type="button" className="popover-close" onClick={() => setShowInfo(false)} aria-label="Close tumor details">×</button>
             <span className="tumor-popover-dot" />
             <strong>Segmented tumor region</strong>
-            {volume !== undefined && <span>{volume.toFixed(3)} cm³ total volume</span>}
+            {volume !== null && volume !== undefined && <span>{volume.toFixed(3)} cm³ total volume</span>}
             {confidence !== null && confidence !== undefined && <span>{(confidence * 100).toFixed(1)}% mean segmentation confidence</span>}
           </div>
         )}

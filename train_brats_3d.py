@@ -50,6 +50,7 @@ def _crop_and_augment(
     rng: np.random.Generator,
     foreground_bias: float = 0.75,
     modality_dropout_prob: float = 0.0,
+    augment: bool = True,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Pad if needed, sample a foreground-biased 3D patch, and apply safe augmentations."""
     spatial = image.shape[1:]
@@ -75,6 +76,8 @@ def _crop_and_augment(
     crop = (slice(None),) + tuple(slice(starts[axis], starts[axis] + patch_size[axis]) for axis in range(3))
     patch_img = image[crop].copy()
     patch_lbl = regions[crop].copy()
+    if not augment:
+        return np.ascontiguousarray(patch_img, dtype=np.float32), np.ascontiguousarray(patch_lbl, dtype=np.float32)
 
     # Random spatial flips along each anatomical axis.
     for axis in (1, 2, 3):
@@ -127,6 +130,8 @@ def _make_dataset(
             cache[idx] = (prepared["image"], prepared["regions"])
 
     class BratsPatchDataset(Dataset):
+        epoch = 0
+
         def __len__(self) -> int:
             return len(records) * patches_per_volume
 
@@ -144,7 +149,7 @@ def _make_dataset(
                 image, regions = prepared["image"], prepared["regions"]
             worker = torch.utils.data.get_worker_info()
             worker_seed = int(worker.seed) if worker else seed
-            rng = np.random.default_rng(np.random.SeedSequence((seed, index, worker_seed)))
+            rng = np.random.default_rng(np.random.SeedSequence((seed, self.epoch, index, worker_seed)))
             patch_img, patch_lbl = _crop_and_augment(
                 image,
                 regions,
@@ -155,6 +160,67 @@ def _make_dataset(
             return torch.from_numpy(patch_img), torch.from_numpy(patch_lbl)
 
     return BratsPatchDataset()
+
+
+def _make_bank_dataset(records, bank_root, patch_size, patches_per_volume, seed, modality_dropout_prob):
+    """Read precomputed, normalized patches without loading whole MRI volumes into RAM."""
+    import torch
+    from torch.utils.data import Dataset
+
+    class PatchBankDataset(Dataset):
+        epoch = 0
+
+        def __len__(self):
+            return len(records) * patches_per_volume
+
+        def __getitem__(self, index):
+            record = records[index // patches_per_volume]
+            rng = np.random.default_rng(np.random.SeedSequence((seed, self.epoch, index)))
+            stem = record["subject_key"]
+            image_file = bank_root / (stem + ".images.npy")
+            if image_file.exists():
+                images = np.load(image_file, mmap_mode="r", allow_pickle=False)
+                labels = np.load(bank_root / (stem + ".regions.npy"), mmap_mode="r", allow_pickle=False)
+                patch_index = (self.epoch - 1 + index % patches_per_volume) % len(images)
+                image = images[patch_index].astype(np.float32)
+                regions = labels[patch_index].astype(np.float32)
+            else:
+                with np.load(bank_root / (stem + ".npz"), allow_pickle=False) as bank:
+                    images, labels = bank["images"], bank["regions"]
+                patch_index = (self.epoch - 1 + index % patches_per_volume) % len(images)
+                image = images[patch_index].astype(np.float32)
+                regions = labels[patch_index].astype(np.float32)
+            if tuple(image.shape[1:]) != tuple(patch_size):
+                raise BratsDataError("Patch bank size does not match --patch-size.")
+            image, regions = _crop_and_augment(
+                image, regions, patch_size, rng, modality_dropout_prob=modality_dropout_prob
+            )
+            return torch.from_numpy(image), torch.from_numpy(regions)
+
+    return PatchBankDataset()
+
+
+def _validation_predictions(model, record, args, device):
+    import torch
+
+    if args.patch_bank:
+        with np.load(args.patch_bank / (record["subject_key"] + ".npz"), allow_pickle=False) as bank:
+            images, regions = bank["images"], bank["regions"]
+        with torch.inference_mode():
+            for image, truth in zip(images[:args.validation_patches_per_subject], regions[:args.validation_patches_per_subject]):
+                if tuple(image.shape[1:]) != tuple(args.patch_size):
+                    raise BratsDataError("Patch bank size does not match --patch-size.")
+                logits = model(torch.from_numpy(image[None].astype(np.float32)).to(device))
+                yield (torch.sigmoid(logits)[0].cpu().numpy() >= DEFAULT_THRESHOLD), truth.astype(bool), None
+    else:
+        prepared, _ = load_prepared_case(
+            Path(record["image_path"]), Path(record["metadata_path"]), label_path=Path(record["label_path"])
+        )
+        _, prediction = predict_brats_volume(
+            model, prepared["image"], args.patch_size, device, threshold=DEFAULT_THRESHOLD, overlap=0.5
+        )
+        spacing = tuple(float(v) for v in np.linalg.norm(prepared["resampled_affine"][:3, :3], axis=0))
+        yield prediction, prepared["regions"].astype(bool), spacing
 
 
 def _write_checkpoint(path: Path, payload: dict[str, Any]) -> None:
@@ -203,14 +269,16 @@ def train(args: argparse.Namespace) -> Path:
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-6)
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if device == "cuda" else None
 
-    train_dataset = _make_dataset(
-        train_records,
-        args.patch_size,
-        args.patches_per_volume,
-        args.seed,
-        cache_volumes=args.cache_volumes,
-        modality_dropout_prob=args.modality_dropout_prob,
-    )
+    if args.patch_bank:
+        train_dataset = _make_bank_dataset(
+            train_records, args.patch_bank, args.patch_size, args.patches_per_volume,
+            args.seed, args.modality_dropout_prob,
+        )
+    else:
+        train_dataset = _make_dataset(
+            train_records, args.patch_size, args.patches_per_volume, args.seed,
+            cache_volumes=args.cache_volumes, modality_dropout_prob=args.modality_dropout_prob,
+        )
     train_loader = DataLoader(
         train_dataset,
         batch_size=args.batch_size,
@@ -235,6 +303,7 @@ def train(args: argparse.Namespace) -> Path:
         "interpolation_order": INTERPOLATION_ORDER,
         "normalization": "per-modality z-score on nonzero foreground voxels",
         "modalities": list(MODALITIES),
+        "required_modalities": list(MODALITIES),
         "regions": list(REGION_NAMES),
         "threshold": DEFAULT_THRESHOLD,
         "loss": f"{args.dice_weight:.2f}*Dice + {1.0 - args.dice_weight:.2f}*BCE",
@@ -242,7 +311,15 @@ def train(args: argparse.Namespace) -> Path:
         "missing_modality_training_enabled": bool(args.modality_dropout_prob > 0.0),
         "label_provenance": sorted({str(r["label_provenance"]) for r in train_records}),
         "dataset_name": train_records[0]["dataset"],
+        "checkpoint_provenance": {
+            "dataset": train_records[0]["dataset"],
+            "label_provenance": sorted({str(r["label_provenance"]) for r in train_records}),
+            "training_script": "train_brats_3d.py",
+            "preprocessing": "RAS canonicalization, target 1 mm isotropic spacing, zero-preserving per-modality z-score",
+            "clinical_status": "research only; not clinically validated",
+        },
         "seed": args.seed,
+        "validation_scope": "fixed sampled patches" if args.patch_bank else "full volumes",
         "clinical_status": CLINICAL_DISCLAIMER,
     }
 
@@ -252,6 +329,7 @@ def train(args: argparse.Namespace) -> Path:
     history_path = checkpoint_path.with_name(checkpoint_path.stem + "_history.json")
 
     for epoch in range(1, args.epochs + 1):
+        train_dataset.epoch = epoch
         model.train()
         epoch_losses: list[float] = []
         for images, targets in train_loader:
@@ -289,31 +367,18 @@ def train(args: argparse.Namespace) -> Path:
             region_dice: dict[str, list[float]] = {name: [] for name in REGION_NAMES}
 
             for record in val_records:
-                prepared, _ = load_prepared_case(
-                    Path(record["image_path"]),
-                    Path(record["metadata_path"]),
-                    label_path=Path(record["label_path"]),
-                )
-                _, pred_regions = predict_brats_volume(
-                    model,
-                    prepared["image"],
-                    args.patch_size,
-                    device,
-                    threshold=DEFAULT_THRESHOLD,
-                    overlap=0.5,
-                )
-                spacing_mm = tuple(float(v) for v in np.linalg.norm(prepared["resampled_affine"][:3, :3], axis=0))
-                metrics = tumor_region_metrics(pred_regions, prepared["regions"].astype(bool), spacing_mm=spacing_mm)
-                if metrics["macro_dice"] is not None:
-                    val_dice.append(float(metrics["macro_dice"]))
-                if metrics["macro_iou"] is not None:
-                    val_iou.append(float(metrics["macro_iou"]))
-                if metrics["macro_hd95_mm"] is not None:
-                    val_hd95.append(float(metrics["macro_hd95_mm"]))
-                for name in REGION_NAMES:
-                    entry = metrics["regions"].get(name)
-                    if entry is not None:
-                        region_dice[name].append(float(entry["dice"]))
+                for pred_regions, truth, spacing_mm in _validation_predictions(model, record, args, device):
+                    metrics = tumor_region_metrics(pred_regions, truth, spacing_mm=spacing_mm)
+                    if metrics["macro_dice"] is not None:
+                        val_dice.append(float(metrics["macro_dice"]))
+                    if metrics["macro_iou"] is not None:
+                        val_iou.append(float(metrics["macro_iou"]))
+                    if metrics["macro_hd95_mm"] is not None:
+                        val_hd95.append(float(metrics["macro_hd95_mm"]))
+                    for name in REGION_NAMES:
+                        entry = metrics["regions"].get(name)
+                        if entry is not None:
+                            region_dice[name].append(float(entry["dice"]))
 
             mean_dice = float(np.mean(val_dice)) if val_dice else 0.0
             mean_iou = float(np.mean(val_iou)) if val_iou else 0.0
@@ -396,6 +461,8 @@ def main() -> int:
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--cache-volumes", action="store_true", help="Cache preprocessed volumes in RAM (Colab speed).")
+    parser.add_argument("--patch-bank", type=Path, help="Use precomputed normalized subject patches for training and sampled validation.")
+    parser.add_argument("--validation-patches-per-subject", type=int, default=2, help="Number of fixed bank patches per validation subject.")
     parser.add_argument("--amp", action="store_true", help="Enable CUDA automatic mixed precision.")
     parser.add_argument("--cpu", action="store_true", help="Force CPU training.")
     args = parser.parse_args()
@@ -405,7 +472,7 @@ def main() -> int:
             raise BratsDataError("--dice-weight must be between 0 and 1.")
         if not (0.0 <= args.modality_dropout_prob < 1.0):
             raise BratsDataError("--modality-dropout-prob must be in [0, 1).")
-        if args.epochs < 1 or args.batch_size < 1 or args.patches_per_volume < 1 or args.val_interval < 1:
+        if args.epochs < 1 or args.batch_size < 1 or args.patches_per_volume < 1 or args.val_interval < 1 or args.validation_patches_per_subject < 1:
             raise BratsDataError("epochs, batch-size, patches-per-volume, and val-interval must be positive.")
         checkpoint = train(args)
     except (BratsDataError, RuntimeError) as error:

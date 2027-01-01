@@ -13,7 +13,7 @@ import io
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 import nibabel as nib
 import numpy as np
@@ -372,6 +372,12 @@ def load_prepared_case(
         channel_order = list(metadata["modalities_in_channel_order"])
     except (OSError, json.JSONDecodeError, KeyError, TypeError) as error:
         raise BratsDataError(f"Could not read channel order from metadata {metadata_path}: {error}") from error
+    if tuple(channel_order) != MODALITIES:
+        raise BratsDataError(
+            "Prepared BraTS modality order mismatch: "
+            f"expected {list(MODALITIES)}, got {channel_order}. "
+            "Rebuild the prepared manifest with T1, T1ce, T2, FLAIR channel ordering."
+        )
     if raw.shape[-1] != len(channel_order):
         raise BratsDataError("MRI channel count does not match metadata sidecar.")
 
@@ -841,6 +847,24 @@ def build_combined_loss(dice_weight: float = 0.5, bce_weight: float = 0.5):
     return _loss
 
 
+def validate_checkpoint_missing_modality_support(
+    config: dict[str, Any],
+    provided_modalities: Iterable[str],
+) -> tuple[bool, list[str]]:
+    """Require explicit checkpoint support before accepting incomplete MRI inputs."""
+    provided = set(provided_modalities)
+    missing = [name for name in MODALITIES if name not in provided]
+    supported = config.get("missing_modality_training_enabled") is True
+    if missing and not supported:
+        raise BratsDataError(
+            "Incomplete BraTS modalities: missing "
+            f"{', '.join(missing)}. This checkpoint does not explicitly declare "
+            "missing-modality training support. Upload T1, T1ce, T2, and FLAIR "
+            "for this checkpoint."
+        )
+    return supported, missing
+
+
 def load_brats_checkpoint(checkpoint_path: Path, device: str):
     """Safely load a self-describing 3D BraTS MONAI U-Net checkpoint."""
     import torch
@@ -854,6 +878,14 @@ def load_brats_checkpoint(checkpoint_path: Path, device: str):
     config = checkpoint["config"]
     if tuple(config.get("modalities", ())) != MODALITIES:
         raise BratsDataError(f"Checkpoint modalities mismatch: expected {MODALITIES}.")
+    if tuple(config.get("required_modalities", config.get("modalities", ()))) != MODALITIES:
+        raise BratsDataError(
+            f"Checkpoint required modalities mismatch: expected {MODALITIES}. "
+            "The checkpoint must declare T1, T1ce, T2, and FLAIR ordering."
+        )
+    missing_support = config.get("missing_modality_training_enabled")
+    if missing_support is not None and not isinstance(missing_support, bool):
+        raise BratsDataError("Checkpoint missing_modality_training_enabled must be a boolean.")
     if tuple(config.get("regions", ())) != REGION_NAMES:
         raise BratsDataError(f"Checkpoint regions mismatch: expected {REGION_NAMES}.")
     model = build_brats_unet(

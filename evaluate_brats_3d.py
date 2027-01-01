@@ -56,6 +56,7 @@ def evaluate_test_split(
     }
 
     for record in test_records:
+        print(f"Evaluating held-out subject {record['subject_key']}", flush=True)
         prepared, _ = load_prepared_case(
             Path(record["image_path"]),
             Path(record["metadata_path"]),
@@ -84,6 +85,7 @@ def evaluate_test_split(
             "predicted_volumes_cm3": volumes["hierarchical_volumes_cm3"],
             "disjoint_volumes_cm3": volumes["disjoint_volumes_cm3"],
         })
+        print(f"  Full-volume macro Dice: {metrics['macro_dice']}", flush=True)
         for name in REGION_NAMES:
             entry = metrics["regions"].get(name)
             if entry is None:

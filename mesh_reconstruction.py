@@ -356,6 +356,8 @@ def build_patient_scene_meshes(
     output_dir: Path,
     anatomy_mask_path: Path | None = None,
     tumor_mask_path: Path | None = None,
+    ich_mask_path: Path | None = None,
+    brain_mask_path: Path | None = None,
     anatomy_labels: dict[int, str] | None = None,
 ) -> dict[str, Any]:
     """Generate unified patient-specific GLB meshes + scene_manifest.json in shared RAS mm space.
@@ -363,8 +365,8 @@ def build_patient_scene_meshes(
     Guarantees identical physical proportions, orientation, and voxel-spacing fidelity
     across all anatomical and tumour structures (never stretched or warped).
     """
-    if anatomy_mask_path is None and tumor_mask_path is None:
-        raise ValueError("Provide at least one of anatomy_mask_path or tumor_mask_path.")
+    if anatomy_mask_path is None and tumor_mask_path is None and ich_mask_path is None and brain_mask_path is None:
+        raise ValueError("Provide an anatomy, tumour or haemorrhage mask.")
 
     from anatomical_segmentation import STRUCTURE_LABELS as DEFAULT_ANATOMY_LABELS
 
@@ -389,6 +391,19 @@ def build_patient_scene_meshes(
                     "Both anatomical and tumour masks must be in the same patient voxel grid."
                 )
         return aff
+
+    if brain_mask_path is not None and brain_mask_path.is_file():
+        brain_img = nib.load(str(brain_mask_path))
+        brain_aff = _validate_ref(brain_img, "Brain context mask")
+        entry = _structure_entry(
+            category="anatomy", label_id=0, name="Estimated brain surface",
+            hemisphere="whole brain", color="#b9c9e4", default_opacity=0.20,
+            binary=np.asanyarray(brain_img.dataobj) > 0, affine=brain_aff,
+            voxel_volume_mm3=abs(float(np.linalg.det(brain_aff[:3, :3]))),
+            output_dir=output_dir, file_stem="brain_envelope",
+        )
+        if entry is not None:
+            structures.append(entry)
 
     if anatomy_mask_path is not None and anatomy_mask_path.is_file():
         anat_img = nib.load(str(anatomy_mask_path))
@@ -438,6 +453,20 @@ def build_patient_scene_meshes(
             )
             if entry is not None:
                 structures.append(entry)
+
+    if ich_mask_path is not None and ich_mask_path.is_file():
+        ich_img = nib.load(str(ich_mask_path))
+        ich_aff = _validate_ref(ich_img, "Haemorrhage mask")
+        ich_data = np.asanyarray(ich_img.dataobj)
+        entry = _structure_entry(
+            category="hemorrhage", label_id=1, name="Intracranial haemorrhage",
+            hemisphere="lesion", color="#dc3545", default_opacity=0.9,
+            binary=ich_data > 0, affine=ich_aff,
+            voxel_volume_mm3=abs(float(np.linalg.det(ich_aff[:3, :3]))),
+            output_dir=output_dir, file_stem="ich_001_haemorrhage",
+        )
+        if entry is not None:
+            structures.append(entry)
 
     assert ref_img is not None and ref_affine is not None
     spacing_mm = [float(v) for v in np.linalg.norm(ref_affine[:3, :3], axis=0)]

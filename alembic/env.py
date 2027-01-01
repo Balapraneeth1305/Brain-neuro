@@ -7,14 +7,18 @@ from sqlalchemy import engine_from_config, pool
 
 load_dotenv()
 
-from database import Base, DATABASE_URL
+from database import Base
 import models  # noqa: F401
 
 config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-database_url = DATABASE_URL or os.getenv("DATABASE_URL")
+database_url = os.getenv("DATABASE_URL")
+if database_url and database_url.startswith("postgres://"):
+    database_url = "postgresql+psycopg://" + database_url.removeprefix("postgres://")
+elif database_url and database_url.startswith("postgresql://"):
+    database_url = "postgresql+psycopg://" + database_url.removeprefix("postgresql://")
 if not database_url:
     raise RuntimeError("DATABASE_URL must be set before running Alembic.")
 config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))

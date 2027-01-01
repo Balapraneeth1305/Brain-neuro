@@ -11,6 +11,8 @@ from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
+JSON_DOCUMENT = sa.JSON().with_variant(postgresql.JSONB(), "postgresql")
+
 revision: str = "20261222_0002"
 down_revision: Union[str, None] = "20261220_0001"
 branch_labels: Union[str, Sequence[str], None] = None
@@ -29,15 +31,15 @@ def upgrade() -> None:
         sa.Column("started_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("completed_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("error_message", sa.Text(), nullable=True),
-        sa.Column("modalities_info", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
-        sa.Column("geometry", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
-        sa.Column("staged_files", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
-        sa.Column("tumor_results", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
-        sa.Column("anatomy_results", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
-        sa.Column("metrics", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
-        sa.Column("artifacts", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
-        sa.Column("model_versions", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
-        sa.Column("warnings", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
+        sa.Column("modalities_info", JSON_DOCUMENT, nullable=False),
+        sa.Column("geometry", JSON_DOCUMENT, nullable=False),
+        sa.Column("staged_files", JSON_DOCUMENT, nullable=False),
+        sa.Column("tumor_results", JSON_DOCUMENT, nullable=True),
+        sa.Column("anatomy_results", JSON_DOCUMENT, nullable=True),
+        sa.Column("metrics", JSON_DOCUMENT, nullable=True),
+        sa.Column("artifacts", JSON_DOCUMENT, nullable=False),
+        sa.Column("model_versions", JSON_DOCUMENT, nullable=False),
+        sa.Column("warnings", JSON_DOCUMENT, nullable=False),
         sa.ForeignKeyConstraint(["api_key_id"], ["api_keys.id"], ondelete="CASCADE"),
     )
     op.create_index("ix_volumetric_analyses_api_key_id", "volumetric_analyses", ["api_key_id"], unique=False)

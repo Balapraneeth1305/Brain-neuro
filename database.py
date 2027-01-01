@@ -24,7 +24,16 @@ def _database_url() -> str | None:
 
 
 DATABASE_URL = _database_url()
-engine = create_engine(DATABASE_URL, pool_pre_ping=True) if DATABASE_URL else None
+def _create_database_engine():
+    if not DATABASE_URL:
+        return None
+    options = {}
+    if DATABASE_URL.startswith("postgresql+"):
+        options = {"connect_args": {"connect_timeout": 5}, "pool_timeout": 5}
+    return create_engine(DATABASE_URL, pool_pre_ping=True, **options)
+
+
+engine = _create_database_engine()
 SessionLocal = (
     sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
     if engine

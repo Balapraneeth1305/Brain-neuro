@@ -56,7 +56,13 @@ function Term({ children, definition }: { children: string; definition: string }
 }
 
 export function ResultsPanel({ result, currentSlice }: { result: PredictionResponse; currentSlice?: PredictionSlice }) {
-  const regionEntries = result.regions.map((region) => [region, result.volume_breakdown_cm3[region]] as const)
+  const physicalAvailable = result.physical_measurements_available
+  const regionEntries = result.regions.map((region) => [
+    region,
+    physicalAvailable
+      ? result.volume_breakdown_cm3?.[region]
+      : result.tumor_pixel_breakdown?.[region],
+  ] as const)
   return (
     <div className="results-panel">
       {result.confidence !== null && (
@@ -70,14 +76,23 @@ export function ResultsPanel({ result, currentSlice }: { result: PredictionRespo
       )}
 
       <section className="result-card volume-card">
-        <div className="panel-title-row"><div><span className="eyebrow">ESTIMATED SEGMENTATION</span><h3>Total volume</h3></div></div>
-        <div className="volume-total">{result.volume_cm3.toFixed(3)} <small>cm³</small></div>
-        <VolumeDonut breakdown={result.volume_breakdown_cm3} />
+        <div className="panel-title-row"><div><span className="eyebrow">ESTIMATED SEGMENTATION</span><h3>{physicalAvailable ? 'Total volume' : 'Segmented pixels'}</h3></div></div>
+        {physicalAvailable ? (
+          <>
+            <div className="volume-total">{result.volume_cm3?.toFixed(3) ?? 'Unavailable'} <small>{result.volume_cm3 !== null ? 'cm³' : ''}</small></div>
+            <VolumeDonut breakdown={result.volume_breakdown_cm3 ?? {}} />
+          </>
+        ) : (
+          <>
+            <div className="volume-total">{result.tumor_pixel_count.toLocaleString()} <small>pixels</small></div>
+            <p className="muted-copy">Physical volume unavailable: {result.physical_measurements_reason}</p>
+          </>
+        )}
         <div className="volume-table">
           {regionEntries.map(([region, volume]) => (
             <div className="volume-row" key={region}>
               <span className="region-name"><span className="region-swatch" style={{ backgroundColor: regionPalette[region] || '#64748b' }} /><Term definition={region === 'Edema' ? 'Swelling around a lesion.' : region === 'Necrotic core' ? 'Central tissue region identified by the segmentation mask.' : 'Enhancing tissue region identified by the segmentation mask.'}>{region}</Term></span>
-              <strong>{volume === undefined ? '—' : `${Number(volume).toFixed(3)} cm³`}</strong>
+              <strong>{volume === undefined ? '—' : physicalAvailable ? `${Number(volume).toFixed(3)} cm³` : `${Number(volume).toLocaleString()} pixels`}</strong>
             </div>
           ))}
         </div>

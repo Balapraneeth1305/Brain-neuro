@@ -17,7 +17,7 @@ import numpy as np
 
 SUPPORTED_NIFTI_EXTENSIONS = (".nii.gz", ".nii")
 SUPPORTED_TUMOR_MODALITIES = ("T1", "T1ce", "T2", "FLAIR")
-SUPPORTED_TASKS = ("tumor", "anatomy", "both")
+SUPPORTED_TASKS = ("tumor", "anatomy", "both", "ich")
 
 GZIP_MAGIC = b"\x1f\x8b"
 MAX_NIFTI_FILE_BYTES = int(os.getenv("MAX_NIFTI_FILE_BYTES", str(200 * 1024 * 1024)))

@@ -1,6 +1,9 @@
 # Brain MRI datasets and preparation
 
-**Reviewed: 2026-12-21.** This project does not download datasets. Obtain each dataset from its official source, review and accept its current terms, then prepare a local manifest. Do not put access-controlled imaging in this repository or commit it to source control.
+An explicitly invoked public MSD pilot preparation utility and its attribution,
+label mapping and limitations are documented in [TRAINING_PILOT_RESULTS.md](TRAINING_PILOT_RESULTS.md).
+
+**Reviewed: 2026-12-21.** The standard preparation pipeline uses local manifests. The optional MSD pilot utility downloads a small public subset only when explicitly invoked. Obtain other datasets from their official sources and review their current terms. Do not commit access-controlled imaging to source control.
 
 ## Dataset roles and provenance
 
@@ -79,7 +82,7 @@ This is a preparation pipeline, not a training/inference migration. The existing
 
 The project now includes a separate, research-only anatomical path:
 
-- [Colab notebook](notebooks/anatomical_segmentation_colab.ipynb): install MONAI dependencies, mount private Drive storage, inspect data provenance/splits, run utility tests, train, evaluate the held-out test subjects, and perform inference. It downloads packages only, **not imaging datasets or labels**.
+- [Colab notebook](notebooks/anatomical_segmentation_colab.ipynb): mount private Drive storage, inspect data provenance/splits, run utility tests, train, evaluate the held-out test subjects, and perform inference. It downloads packages only, **not imaging datasets or labels**. Its package ranges and host-managed PyTorch runtime are not a locked CUDA environment; see [TRAINING_WORKFLOW.md](TRAINING_WORKFLOW.md) for the pinned CPU baseline and run-record requirements.
 - [anatomical_segmentation.py](anatomical_segmentation.py): NIfTI validation, T1 selection, RAS canonicalization, 1 mm isotropic resampling (cubic MRI interpolation; nearest-neighbor labels), nonzero-voxel z-score normalization, label mapping, volumetric and surface-distance metrics (Dice, IoU, precision, recall, absolute volume error in mm³, symmetric HD95 and ASSD in mm), source-grid restoration (including `MGHImage` → NIfTI-1 headers with `mm` units), and PLY mesh + `meshes_manifest.json` export.
 - [train_anatomical.py](train_anatomical.py): MONAI 3D U-Net with PyTorch Dice + cross-entropy loss (plus optional `--cache-volumes` for Colab speed and `--amp` for CUDA mixed precision). Other nonzero FreeSurfer aseg labels are ignored by the loss rather than mislabeled as background. The label map currently targets bilateral cerebral white matter/cortex, lateral ventricles, cerebellum white matter/cortex, thalamus, caudate, putamen, pallidum, hippocampus, amygdala, accumbens area, and brain stem (plus background). Output masks retain their original FreeSurfer aseg IDs.
 - [infer_anatomical.py](infer_anatomical.py): safe checkpoint loading (`weights_only=True`), sliding-window inference, inverse resampling into the input grid with source affine/header retained, a JSON sidecar (`<stem>.json`, stripping `.nii.gz`) with per-structure voxel counts, volumes in mm³, and RAS centroids, and optional per-structure PLY surfaces plus `meshes_manifest.json`.
@@ -126,7 +129,7 @@ The model is 1-channel T1, **26 output classes** (background plus 25 selected Fr
 
 A separate, research-only **PyTorch/MONAI 3D U-Net** baseline for genuine BraTS ground-truth labels (`0/1/2/4` → hierarchical `WT`, `TC`, `ET` channels):
 
-- [Colab GPU notebook](notebooks/brats_3d_segmentation_colab.ipynb): install `requirements-brats3d.txt`, verify genuine BraTS manifest provenance, train with AMP + Dice/BCE loss, plot validation curves, evaluate held-out test split (Dice, IoU, HD95, volume error), run inference, and inspect orthogonal overlays.
+- [Colab GPU notebook](notebooks/brats_3d_segmentation_colab.ipynb): verify genuine BraTS manifest provenance, train with Dice/BCE loss, plot validation curves, evaluate held-out test split (Dice, IoU, HD95, volume error), run inference, and inspect orthogonal overlays. Its package ranges and host-managed PyTorch runtime are not a locked CUDA environment; see [TRAINING_WORKFLOW.md](TRAINING_WORKFLOW.md) for the pinned CPU baseline and run-record requirements.
 - [tumor_segmentation_3d.py](tumor_segmentation_3d.py): shared preprocessing/normalization (exact pass-through when already RAS 1 mm isotropic; otherwise trilinear image / nearest label resampling + zero-preserving per-modality z-score), missing-modality support, MONAI 3D `UNet`, combined Dice + BCE loss, Dice/IoU/HD95 metrics, exact affine-based physical volume calculation, and FastAPI payload builder.
 - [train_brats_3d.py](train_brats_3d.py): foreground-biased 128³ patch training, optional `--modality-dropout-prob` for missing-modality robustness, `--cache-volumes`, `--amp`, cosine LR schedule, validation sliding-window Dice/IoU/HD95, self-describing `.pt` checkpoints + `.json` config + `_history.json`.
 - [evaluate_brats_3d.py](evaluate_brats_3d.py): held-out test split evaluation for `WT`, `TC`, `ET` (plus optional `--drop-modality` ablation).
@@ -138,9 +141,26 @@ Prepare BraTS data with `--normalization none` so normalization runs exactly onc
 ```powershell
 py -3.11 -m pip install -r requirements-brats3d.txt
 py -3.11 prepare_datasets.py --manifest C:\data\brats.jsonl --input-root C:\data --output-root C:\prepared-brats --seed 42 --normalization none
-py -3.11 train_brats_3d.py --manifest C:\prepared-brats\manifest.jsonl --data-root C:\prepared-brats --output C:\model-output\brats_3d_unet.pt --epochs 100 --amp
+py -3.11 train_brats_3d.py --manifest C:\prepared-brats\manifest.jsonl --data-root C:\prepared-brats --output C:\model-output\brats_3d_unet.pt --epochs 100
 py -3.11 evaluate_brats_3d.py --manifest C:\prepared-brats\manifest.jsonl --data-root C:\prepared-brats --checkpoint C:\model-output\brats_3d_unet.pt
 py -3.11 infer_brats_3d.py --t1 T1.nii.gz --t1ce T1ce.nii.gz --t2 T2.nii.gz --flair FLAIR.nii.gz --checkpoint C:\model-output\brats_3d_unet.pt --output pred_brats.nii.gz --fastapi-json pred_payload.json
 ```
+
+The model-specific training guide documents labels, preprocessing parity, CPU/CUDA environment limits, complete PowerShell commands, and held-out evaluation. The checked-in 3D requirements install CPU-only PyTorch; use `--amp` only in a compatible CUDA environment.
+
+### 3D BraTS checkpoint contract
+
+A serving checkpoint must be an actual BraTS 3D checkpoint produced for this codebase. It must contain:
+
+- `modalities = ("T1", "T1ce", "T2", "FLAIR")` in that exact channel order
+- `required_modalities = ("T1", "T1ce", "T2", "FLAIR")`
+- `regions = ("WT", "TC", "ET")`
+- target spacing, interpolation order, patch size, normalization, threshold, and architecture fields
+- `missing_modality_training_enabled = false` unless the training run used an actual positive modality-dropout probability
+- model state and version/provenance metadata
+
+The 3D BraTS checkpoint must not be the legacy 2D `best_unet_brats.pt` HDF5 model. A prepared 4D stack must also use exactly `T1, T1ce, T2, FLAIR` channel ordering. Individual uploads are validated for mm units, identical 3D shape, affine, and co-registration.
+
+Inference rejects missing modalities unless the checkpoint explicitly declares supported modality dropout. Missing channels are not silently invented. Checkpoint provenance should identify the authorized BraTS dataset/release, expert label provenance, split subject keys, training script, modality dropout setting, preprocessing, and seed. The supplied checkpoint is not evidence of clinical validation.
 
 All outputs are research segmentations only and are **not** validated for clinical diagnosis.

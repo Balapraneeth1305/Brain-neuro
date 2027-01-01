@@ -11,6 +11,8 @@ from alembic import op
 import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 
+JSON_DOCUMENT = sa.JSON().with_variant(postgresql.JSONB(), "postgresql")
+
 revision: str = "20261220_0001"
 down_revision: Union[str, None] = None
 branch_labels: Union[str, Sequence[str], None] = None
@@ -39,9 +41,9 @@ def upgrade() -> None:
         sa.Column("tumor_detected", sa.Boolean(), nullable=False),
         sa.Column("confidence", sa.Float(), nullable=True),
         sa.Column("volume_cm3", sa.Float(), nullable=False),
-        sa.Column("volume_breakdown", postgresql.JSONB(astext_type=sa.Text()), nullable=False),
-        sa.Column("dice", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
-        sa.Column("tumor_centroid", postgresql.JSONB(astext_type=sa.Text()), nullable=True),
+        sa.Column("volume_breakdown", JSON_DOCUMENT, nullable=False),
+        sa.Column("dice", JSON_DOCUMENT, nullable=True),
+        sa.Column("tumor_centroid", JSON_DOCUMENT, nullable=True),
         sa.Column("model_version", sa.String(length=128), nullable=False),
         sa.ForeignKeyConstraint(["api_key_id"], ["api_keys.id"], ondelete="CASCADE"),
     )

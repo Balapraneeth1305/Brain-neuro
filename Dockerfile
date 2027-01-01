@@ -12,15 +12,15 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu torch \
-    && pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app.py database.py models.py create_api_key.py medical_io.py segmentation_service.py volumetric_router.py mesh_reconstruction.py anatomical_segmentation.py infer_anatomical.py tumor_segmentation_3d.py ./
+COPY app.py database.py models.py create_api_key.py cleanup_volumetric_storage.py analysis_lifecycle.py medical_io.py segmentation_service.py volumetric_router.py mesh_reconstruction.py anatomical_segmentation.py infer_anatomical.py tumor_segmentation_3d.py ./
+COPY brain_envelope.py instance_ct_segmentation.py prepare_instance_2022.py ./
 COPY best_unet_brats.pt ./
 COPY alembic.ini ./
 COPY alembic ./alembic
 
-RUN mkdir -p /var/lib/neurotwin/analyses \
+RUN mkdir -p /var/lib/neurotwin/analyses /var/lib/neurotwin/models \
     && chown -R 10001:10001 /app /var/lib/neurotwin
 USER 10001:10001
 

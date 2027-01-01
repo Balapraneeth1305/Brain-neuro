@@ -39,7 +39,11 @@ export function HistoryPage() {
   const selected = selectedIndex >= 0 ? analyses[selectedIndex] : null
   const previous = selectedIndex >= 0 ? analyses[selectedIndex + 1] ?? null : null
   const comparison = useMemo(() => {
-    if (!selected || !previous) return []
+    if (!selected || !previous ||
+      !selected.physical_measurements_available ||
+      !previous.physical_measurements_available ||
+      selected.volume_cm3 === null ||
+      previous.volume_cm3 === null) return []
     return [
       { scan: 'Previous scan', volume: previous.volume_cm3 },
       { scan: 'Selected scan', volume: selected.volume_cm3 },
@@ -91,7 +95,11 @@ export function HistoryPage() {
         </div>
       )}
 
-      {selected && previous && (
+      {selected && previous &&
+        selected.physical_measurements_available &&
+        previous.physical_measurements_available &&
+        selected.volume_cm3 !== null &&
+        previous.volume_cm3 !== null && (
         <section className="history-compare result-card" aria-label="Volume comparison with previous scan">
           <div className="panel-title-row">
             <div><span className="eyebrow">LONGITUDINAL VIEW</span><h2><BarChart3 size={19} /> Volume comparison</h2></div>
@@ -145,7 +153,10 @@ export function HistoryPage() {
                   <small>{analysis.slice_count} slices · Model {analysis.model_version}</small>
                 </div>
                 <div className="history-metric">
-                  <span>Total volume</span><strong>{analysis.volume_cm3.toFixed(3)} cm³</strong>
+                  <span>{analysis.physical_measurements_available ? 'Total volume' : 'Segmented pixels'}</span>
+                  <strong>{analysis.physical_measurements_available
+                    ? `${analysis.volume_cm3?.toFixed(3) ?? 'Unavailable'}${analysis.volume_cm3 !== null ? ' cm³' : ''}`
+                    : `${analysis.tumor_pixel_count?.toLocaleString() ?? 'Unavailable'} pixels`}</strong>
                 </div>
                 <div className="history-metric">
                   <span>Confidence</span><strong>{analysis.confidence === null ? '—' : `${(analysis.confidence * 100).toFixed(1)}%`}</strong>

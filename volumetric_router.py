@@ -1,21 +1,27 @@
 """FastAPI router for 3D NIfTI upload, anatomical/tumour segmentation, results, and history."""
 
-from __future__ import annotations
-
 import json
 import logging
 import os
 import shutil
 import tempfile
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 import anyio
+from analysis_lifecycle import (
+    CleanupReport,
+    LifecycleSettings,
+    StorageCapacityError,
+    cleanup_volumetric_storage,
+    ensure_storage_capacity,
+)
 from fastapi import (
     APIRouter,
-    BackgroundTasks,
     Depends,
     File,
     Form,
@@ -25,7 +31,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import FileResponse, JSONResponse
-from sqlalchemy import desc, func, select
+from sqlalchemy import desc, func, select, update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -52,12 +58,26 @@ from segmentation_service import (
     ServiceUnavailableError,
     execute_volumetric_pipeline,
     get_model_availability,
+    validate_tumor_inference_modalities,
 )
 
 logger = logging.getLogger("neurotwin.volumetric")
+
+
+def _validate_task_inputs(task: str, staged: dict[str, str]) -> None:
+    if task == "ich" and "CT" not in staged:
+        raise HTTPException(status_code=400, detail="CT haemorrhage segmentation requires a CT NIfTI upload.")
+    if task != "ich" and "CT" in staged:
+        raise HTTPException(status_code=400, detail="Select CT haemorrhage for a CT upload.")
+    if task in {"anatomy", "both"} and "T1" not in staged:
+        raise HTTPException(status_code=400, detail="Anatomical segmentation requires a T1 NIfTI upload.")
+    if task == "ich" and not get_model_availability()["ich_ct"]["available"]:
+        raise HTTPException(status_code=503, detail="CT haemorrhage checkpoint missing. Set MODEL_ICH_PATH.")
 CLEANUP_INPUTS_AFTER_ANALYSIS = os.getenv("CLEANUP_INPUTS_AFTER_ANALYSIS", "true").lower() in {
     "1", "true", "yes"
 }
+JOB_LEASE_SECONDS = int(os.getenv("JOB_LEASE_SECONDS", "3600"))
+JOB_POLL_SECONDS = float(os.getenv("JOB_POLL_SECONDS", "1"))
 
 
 def _job_summary(job: VolumetricAnalysis) -> dict[str, Any]:
@@ -81,6 +101,7 @@ def _job_summary(job: VolumetricAnalysis) -> dict[str, Any]:
         "tumor_detected": (job.tumor_results or {}).get("tumor_detected"),
         "tumor_volume_cm3": (job.tumor_results or {}).get("total_volume_cm3"),
         "detected_structure_count": (job.anatomy_results or {}).get("detected_structure_count"),
+        "hemorrhage_volume_cm3": (job.ich_results or {}).get("volume_cm3"),
         "model_versions": job.model_versions,
         "warnings": job.warnings,
     }
@@ -96,6 +117,7 @@ def _job_full_results(job: VolumetricAnalysis) -> dict[str, Any]:
         "geometry_full": job.geometry,
         "tumor_results": job.tumor_results,
         "anatomy_results": job.anatomy_results,
+        "ich_results": job.ich_results,
         "metrics_vs_ground_truth": job.metrics,
         "artifacts": artifact_urls,
         "clinical_status": CLINICAL_DISCLAIMER,
@@ -113,7 +135,7 @@ def _validate_and_stage_uploads(
     """Validate extensions, contents, dimensions, modality labels, and co-registration."""
     named_uploads: dict[str, UploadFile] = {}
     for mod_name, upload in raw_modality_uploads.items():
-        canonical = normalize_modality_name(mod_name)
+        canonical = "CT" if mod_name == "CT" else normalize_modality_name(mod_name)
         if canonical in named_uploads:
             raise MedicalValidationError(f"Duplicate upload for modality {canonical}.")
         named_uploads[canonical] = upload
@@ -133,6 +155,10 @@ def _validate_and_stage_uploads(
         raise MedicalValidationError(
             "Upload at least one NIfTI MRI volume (.nii or .nii.gz) for T1, T1ce, T2, or FLAIR."
         )
+    if "CT" in named_uploads and len(named_uploads) != 1:
+        raise MedicalValidationError("Upload CT separately from MRI sequences.")
+    if "CT" in named_uploads and ground_truth is not None:
+        raise MedicalValidationError("CT ground-truth evaluation is available through the INSTANCE evaluation workflow.")
 
     base_dir = analysis_dir_for(analysis_id, storage_root)
     input_dir = base_dir / "inputs"
@@ -147,7 +173,7 @@ def _validate_and_stage_uploads(
         except OSError:
             pass
 
-        for modality in SUPPORTED_TUMOR_MODALITIES:
+        for modality in (*SUPPORTED_TUMOR_MODALITIES, "CT"):
             upload = named_uploads.get(modality)
             if upload is None:
                 continue
@@ -156,7 +182,7 @@ def _validate_and_stage_uploads(
             upload.file.seek(0)
             stream_upload_to_file(upload.file, dest, max_bytes=MAX_NIFTI_FILE_BYTES)
             validate_nifti_file_contents(dest, ext)
-            geo = validate_nifti_geometry(dest, description=f"{modality} MRI", require_mm=True)
+            geo = validate_nifti_geometry(dest, description=f"{modality} volume", require_mm=True)
             if geo["nonzero_voxels"] == 0:
                 raise MedicalValidationError(f"{modality} MRI volume is all zero.")
             geometries[modality] = geo
@@ -177,14 +203,239 @@ def _validate_and_stage_uploads(
         remove_analysis_storage(analysis_id, storage_root)
         raise
 
-    provided = [m for m in SUPPORTED_TUMOR_MODALITIES if m in geometries]
-    missing = [m for m in SUPPORTED_TUMOR_MODALITIES if m not in geometries]
+    provided = [m for m in (*SUPPORTED_TUMOR_MODALITIES, "CT") if m in geometries]
+    missing = [] if "CT" in geometries else [m for m in SUPPORTED_TUMOR_MODALITIES if m not in geometries]
     modalities_info = {
         "provided": provided,
         "missing": missing,
         "has_ground_truth": "ground_truth" in staged_files,
     }
     return staged_files, ref_geometry, modalities_info
+
+
+class VolumetricJobExecutor:
+    """Database-backed queue executor with leases to prevent duplicate processing."""
+
+    def __init__(
+        self,
+        session_factory: sessionmaker[Session],
+        storage_root: Path,
+        cleanup_inputs: bool,
+        tumor_runner: Callable[..., dict[str, Any]] | None = None,
+        anatomy_runner: Callable[..., dict[str, Any]] | None = None,
+        poll_seconds: float = JOB_POLL_SECONDS,
+        lease_seconds: int = JOB_LEASE_SECONDS,
+        lifecycle_settings: LifecycleSettings | None = None,
+    ) -> None:
+        self.session_factory = session_factory
+        self.storage_root = storage_root
+        self.cleanup_inputs = cleanup_inputs
+        self.tumor_runner = tumor_runner
+        self.anatomy_runner = anatomy_runner
+        self.poll_seconds = poll_seconds
+        self.lease_seconds = lease_seconds
+        self.lifecycle_settings = lifecycle_settings or LifecycleSettings.from_environment()
+        self.worker_id = f"worker-{uuid.uuid4().hex}"
+        self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self.recover_stale_jobs()
+        self.run_storage_cleanup()
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._poll_loop,
+            name="neurotwin-volumetric-jobs",
+            daemon=True,
+        )
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    def run_storage_cleanup(self) -> CleanupReport:
+        return cleanup_volumetric_storage(
+            storage_root=self.storage_root,
+            session_factory=self.session_factory,
+            settings=self.lifecycle_settings,
+        )
+
+    def recover_stale_jobs(self) -> None:
+        """Move stale processing leases back to queued after a worker restart."""
+        cutoff = datetime.now(timezone.utc)
+        db = self.session_factory()
+        try:
+            result = db.execute(
+                update(VolumetricAnalysis)
+                .where(
+                    VolumetricAnalysis.status == "processing",
+                    (
+                        (VolumetricAnalysis.lease_expires_at.is_(None))
+                        | (VolumetricAnalysis.lease_expires_at <= cutoff)
+                    ),
+                )
+                .values(
+                    status="queued",
+                    worker_id=None,
+                    lease_expires_at=None,
+                    started_at=None,
+                    completed_at=None,
+                    error_message=None,
+                )
+            )
+            db.commit()
+            if result.rowcount:
+                logger.warning("Recovered %s stale volumetric jobs.", result.rowcount)
+        except SQLAlchemyError:
+            db.rollback()
+            logger.exception("Could not recover stale volumetric jobs.")
+        finally:
+            db.close()
+
+    def claim_next_job(self) -> tuple[VolumetricAnalysis, str] | None:
+        """Atomically claim one queued job for this worker."""
+        db = self.session_factory()
+        worker_id = f"{self.worker_id}-{uuid.uuid4().hex}"
+        lease_expires_at = datetime.now(timezone.utc).replace(microsecond=0)
+        lease_expires_at = lease_expires_at.fromtimestamp(
+            lease_expires_at.timestamp() + self.lease_seconds,
+            tz=timezone.utc,
+        )
+        try:
+            job = db.scalar(
+                select(VolumetricAnalysis)
+                .where(VolumetricAnalysis.status == "queued")
+                .order_by(VolumetricAnalysis.created_at, VolumetricAnalysis.id)
+                .limit(1)
+            )
+            if job is None:
+                return None
+            result = db.execute(
+                update(VolumetricAnalysis)
+                .where(
+                    VolumetricAnalysis.id == job.id,
+                    VolumetricAnalysis.status == "queued",
+                )
+                .values(
+                    status="processing",
+                    worker_id=worker_id,
+                    lease_expires_at=lease_expires_at,
+                    started_at=datetime.now(timezone.utc),
+                    completed_at=None,
+                    error_message=None,
+                )
+            )
+            db.commit()
+            if result.rowcount != 1:
+                return None
+            db.refresh(job)
+            return job, worker_id
+        except SQLAlchemyError:
+            db.rollback()
+            logger.exception("Could not claim a queued volumetric job.")
+            return None
+        finally:
+            db.close()
+
+    def claim_specific_job(
+        self,
+        analysis_id: uuid.UUID,
+        task: str,
+    ) -> tuple[VolumetricAnalysis, str] | None:
+        """Atomically claim a specific uploaded/failed/completed job for wait=true execution."""
+        db = self.session_factory()
+        worker_id = f"{self.worker_id}-sync-{uuid.uuid4().hex}"
+        lease_expires_at = datetime.fromtimestamp(
+            datetime.now(timezone.utc).timestamp() + self.lease_seconds,
+            tz=timezone.utc,
+        )
+        try:
+            result = db.execute(
+                update(VolumetricAnalysis)
+                .where(
+                    VolumetricAnalysis.id == analysis_id,
+                    VolumetricAnalysis.status.in_(["uploaded", "queued", "failed", "completed"]),
+                    VolumetricAnalysis.status != "processing",
+                )
+                .values(
+                    status="processing",
+                    task=task,
+                    worker_id=worker_id,
+                    lease_expires_at=lease_expires_at,
+                    started_at=datetime.now(timezone.utc),
+                    completed_at=None,
+                    error_message=None,
+                )
+            )
+            db.commit()
+            if result.rowcount != 1:
+                return None
+            job = db.scalar(
+                select(VolumetricAnalysis).where(VolumetricAnalysis.id == analysis_id)
+            )
+            return (job, worker_id) if job is not None else None
+        except SQLAlchemyError:
+            db.rollback()
+            logger.exception("Could not claim specific volumetric job %s.", analysis_id)
+            return None
+        finally:
+            db.close()
+
+    def _renew_lease(self, analysis_id: uuid.UUID, worker_id: str) -> None:
+        db = self.session_factory()
+        try:
+            lease_expires_at = datetime.fromtimestamp(
+                datetime.now(timezone.utc).timestamp() + self.lease_seconds,
+                tz=timezone.utc,
+            )
+            db.execute(
+                update(VolumetricAnalysis)
+                .where(
+                    VolumetricAnalysis.id == analysis_id,
+                    VolumetricAnalysis.status == "processing",
+                    VolumetricAnalysis.worker_id == worker_id,
+                )
+                .values(lease_expires_at=lease_expires_at)
+            )
+            db.commit()
+        except SQLAlchemyError:
+            db.rollback()
+        finally:
+            db.close()
+
+    def _poll_loop(self) -> None:
+        next_cleanup = time.monotonic() + self.lifecycle_settings.cleanup_interval_seconds
+        while not self._stop.is_set():
+            self.recover_stale_jobs()
+            if time.monotonic() >= next_cleanup:
+                self.run_storage_cleanup()
+                next_cleanup = time.monotonic() + self.lifecycle_settings.cleanup_interval_seconds
+            claimed = self.claim_next_job()
+            if claimed is None:
+                self._wake.clear()
+                self._stop.wait(self.poll_seconds)
+                continue
+            job, worker_id = claimed
+            _execute_job_worker(
+                analysis_id=job.id,
+                task=job.task,
+                session_factory=self.session_factory,
+                storage_root=self.storage_root,
+                cleanup_inputs=self.cleanup_inputs,
+                tumor_runner=self.tumor_runner,
+                anatomy_runner=self.anatomy_runner,
+                worker_id=worker_id,
+                lease_seconds=self.lease_seconds,
+                lease_renewer=self._renew_lease,
+            )
 
 
 def _execute_job_worker(
@@ -196,21 +447,40 @@ def _execute_job_worker(
     cleanup_inputs: bool,
     tumor_runner: Callable[..., dict[str, Any]] | None = None,
     anatomy_runner: Callable[..., dict[str, Any]] | None = None,
+    worker_id: str | None = None,
+    lease_seconds: int = JOB_LEASE_SECONDS,
+    lease_renewer: Callable[[uuid.UUID, str], None] | None = None,
 ) -> None:
-    """Synchronous worker executed in a background thread pool (never blocks event loop)."""
+    """Execute an already claimed database job and record a terminal state."""
     db = session_factory()
+    # Keep the claimed state unchanged until the conditional terminal update.
+    # This also works with session factories that enable autoflush by default.
+    db.autoflush = False
     base_dir = analysis_dir_for(analysis_id, storage_root)
     input_dir = base_dir / "inputs"
     artifact_dir = base_dir / "artifacts"
+    heartbeat_stop = threading.Event()
+    heartbeat_thread: threading.Thread | None = None
     try:
         job = db.scalar(select(VolumetricAnalysis).where(VolumetricAnalysis.id == analysis_id))
         if job is None:
             return
-        job.status = "processing"
-        job.task = task
-        job.started_at = datetime.now(timezone.utc)
-        job.error_message = None
-        db.commit()
+        if worker_id is not None and (
+            job.status != "processing" or job.worker_id != worker_id
+        ):
+            return
+
+        if worker_id is not None and lease_renewer is not None:
+            def _heartbeat() -> None:
+                while not heartbeat_stop.wait(max(1.0, lease_seconds / 3.0)):
+                    lease_renewer(analysis_id, worker_id)
+
+            heartbeat_thread = threading.Thread(
+                target=_heartbeat,
+                name=f"neurotwin-job-lease-{analysis_id}",
+                daemon=True,
+            )
+            heartbeat_thread.start()
 
         modality_paths: dict[str, Path] = {}
         gt_path: Path | None = None
@@ -220,7 +490,7 @@ def _execute_job_worker(
                 raise MedicalValidationError(f"Staged file for {key!r} is missing.")
             if key == "ground_truth":
                 gt_path = full_path
-            elif key in SUPPORTED_TUMOR_MODALITIES:
+            elif key in (*SUPPORTED_TUMOR_MODALITIES, "CT"):
                 modality_paths[key] = full_path
 
         with tempfile.TemporaryDirectory(prefix="neurotwin_work_") as work_tmp:
@@ -246,31 +516,89 @@ def _execute_job_worker(
 
         job.tumor_results = outcome["tumor_results"]
         job.anatomy_results = outcome["anatomy_results"]
+        job.ich_results = outcome.get("ich_results")
         job.metrics = outcome["metrics"]
         job.artifacts = outcome["artifacts"]
         job.model_versions = outcome["model_versions"]
         job.warnings = outcome["warnings"]
         job.status = "completed"
         job.completed_at = datetime.now(timezone.utc)
+        job.worker_id = None
+        job.lease_expires_at = None
         if cleanup_inputs:
             if input_dir.exists():
                 shutil.rmtree(input_dir, ignore_errors=True)
             job.staged_files = {}
+        if worker_id is not None:
+            result = db.execute(
+                update(VolumetricAnalysis)
+                .where(
+                    VolumetricAnalysis.id == analysis_id,
+                    VolumetricAnalysis.status == "processing",
+                    VolumetricAnalysis.worker_id == worker_id,
+                )
+                .values(
+                    status="completed",
+                    completed_at=datetime.now(timezone.utc),
+                    worker_id=None,
+                    lease_expires_at=None,
+                    tumor_results=job.tumor_results,
+                    anatomy_results=job.anatomy_results,
+                    ich_results=job.ich_results,
+                    metrics=job.metrics,
+                    artifacts=job.artifacts,
+                    model_versions=job.model_versions,
+                    warnings=job.warnings,
+                    staged_files=job.staged_files,
+                )
+            )
+            if result.rowcount != 1:
+                db.rollback()
+                return
         db.commit()
         logger.info("Completed volumetric analysis %s (task=%s).", analysis_id, task)
     except Exception as error:
         db.rollback()
         logger.exception("Volumetric analysis %s failed.", analysis_id)
         try:
-            job = db.scalar(select(VolumetricAnalysis).where(VolumetricAnalysis.id == analysis_id))
-            if job is not None:
-                job.status = "failed"
-                job.completed_at = datetime.now(timezone.utc)
-                job.error_message = str(error)[:1000]
-                db.commit()
+            if cleanup_inputs and input_dir.exists():
+                shutil.rmtree(input_dir, ignore_errors=True)
+            if worker_id is not None:
+                failure_values = {
+                    "status": "failed",
+                    "completed_at": datetime.now(timezone.utc),
+                    "worker_id": None,
+                    "lease_expires_at": None,
+                    "error_message": str(error)[:1000],
+                }
+                if cleanup_inputs:
+                    failure_values["staged_files"] = {}
+                db.execute(
+                    update(VolumetricAnalysis)
+                    .where(
+                        VolumetricAnalysis.id == analysis_id,
+                        VolumetricAnalysis.status == "processing",
+                        VolumetricAnalysis.worker_id == worker_id,
+                    )
+                    .values(**failure_values)
+                )
+            else:
+                job = db.scalar(select(VolumetricAnalysis).where(VolumetricAnalysis.id == analysis_id))
+                if job is not None:
+                    job.status = "failed"
+                    job.completed_at = datetime.now(timezone.utc)
+                    job.worker_id = None
+                    job.lease_expires_at = None
+                    job.error_message = str(error)[:1000]
+                    if cleanup_inputs:
+                        job.staged_files = {}
+            db.commit()
         except SQLAlchemyError:
             db.rollback()
     finally:
+        heartbeat_stop.set()
+        if heartbeat_thread is not None:
+            heartbeat_thread.join(timeout=1)
         db.close()
 
 
@@ -287,6 +615,18 @@ def create_volumetric_router(
 ) -> APIRouter:
     """Create the /api/v1 volumetric NIfTI upload, analysis, results, and history router."""
     router = APIRouter(prefix="/api/v1", tags=["volumetric-3d"])
+    executor: VolumetricJobExecutor | None = None
+    factory = session_factory_getter()
+    if factory is not None:
+        executor = VolumetricJobExecutor(
+            session_factory=factory,
+            storage_root=storage_root,
+            cleanup_inputs=cleanup_inputs_after_analysis,
+            tumor_runner=tumor_runner,
+            anatomy_runner=anatomy_runner,
+        )
+        executor.start()
+        router.add_event_handler("shutdown", executor.stop)
 
     def _apply_limit(func_obj):
         return limiter.limit("30/minute")(func_obj) if limiter is not None else func_obj
@@ -303,6 +643,8 @@ def create_volumetric_router(
         t1ce: UploadFile | None = File(default=None),
         t2: UploadFile | None = File(default=None),
         flair: UploadFile | None = File(default=None),
+        ct: UploadFile | None = File(default=None),
+        ct_hu_confirmed: bool = Form(default=False),
         ground_truth: UploadFile | None = File(default=None),
         files: list[UploadFile] = File(default=[]),
         patient_ref: str | None = Form(default=None, max_length=128),
@@ -311,8 +653,14 @@ def create_volumetric_router(
     ) -> dict[str, Any]:
         if db is None:
             raise HTTPException(status_code=503, detail="Database is not configured.")
+        try:
+            ensure_storage_capacity(storage_root, LifecycleSettings.from_environment())
+        except StorageCapacityError as error:
+            raise HTTPException(status_code=507, detail=str(error)) from error
+        if ct is not None and not ct_hu_confirmed:
+            raise HTTPException(status_code=400, detail="Confirm CT intensities are in Hounsfield units.")
         explicit = {
-            k: v for k, v in {"T1": t1, "T1ce": t1ce, "T2": t2, "FLAIR": flair}.items() if v is not None
+            k: v for k, v in {"T1": t1, "T1ce": t1ce, "T2": t2, "FLAIR": flair, "CT": ct}.items() if v is not None
         }
         analysis_id = uuid.uuid4()
         try:
@@ -352,7 +700,7 @@ def create_volumetric_router(
 
         return {
             **_job_summary(job),
-            "next_step": f"POST /api/v1/analyses/{job.id}/run with task=tumor|anatomy|both",
+            "next_step": f"POST /api/v1/analyses/{job.id}/run with task=tumor|anatomy|both|ich",
         }
 
     @router.post("/analyses/{analysis_id}/run", status_code=202)
@@ -360,7 +708,6 @@ def create_volumetric_router(
     def trigger_analysis(
         request: Request,
         analysis_id: uuid.UUID,
-        background_tasks: BackgroundTasks,
         task: str = Query(default="tumor"),
         api_key: ApiKey = Depends(require_api_key),
         db: Session = Depends(get_db),
@@ -385,38 +732,70 @@ def create_volumetric_router(
                 status_code=409,
                 detail="Staged NIfTI inputs are no longer available; upload the scan again to re-run.",
             )
-        if task in {"anatomy", "both"} and "T1" not in job.staged_files:
-            raise HTTPException(status_code=400, detail="Anatomical segmentation requires a T1 NIfTI upload.")
+        _validate_task_inputs(task, job.staged_files)
+        if task in {"tumor", "both"} and tumor_runner is None:
+            try:
+                validate_tumor_inference_modalities(job.staged_files.keys())
+            except ServiceUnavailableError as error:
+                detail = str(error)
+                status_code = 400 if "Incomplete BraTS modalities" in detail else 503
+                raise HTTPException(status_code=status_code, detail=detail) from error
 
-        job.task = task
-        job.status = "queued"
-        job.error_message = None
+        result = db.execute(
+            update(VolumetricAnalysis)
+            .where(
+                VolumetricAnalysis.id == analysis_id,
+                VolumetricAnalysis.api_key_id == api_key.id,
+                VolumetricAnalysis.status.in_(["uploaded", "failed", "completed"]),
+            )
+            .values(
+                task=task,
+                status="queued",
+                worker_id=None,
+                lease_expires_at=None,
+                started_at=None,
+                completed_at=None,
+                error_message=None,
+            )
+        )
+        if result.rowcount != 1:
+            db.rollback()
+            raise HTTPException(status_code=409, detail="Analysis is already queued or processing.")
         db.commit()
         db.refresh(job)
-
-        background_tasks.add_task(
-            _execute_job_worker,
-            analysis_id=job.id,
-            task=task,
-            session_factory=factory,
-            storage_root=storage_root,
-            cleanup_inputs=cleanup_inputs_after_analysis,
-            tumor_runner=tumor_runner,
-            anatomy_runner=anatomy_runner,
-        )
+        if executor is not None:
+            executor.wake()
+            claimed = executor.claim_specific_job(job.id, task)
+            if claimed is not None:
+                claimed_job, worker_id = claimed
+                _execute_job_worker(
+                    analysis_id=claimed_job.id,
+                    task=task,
+                    session_factory=factory,
+                    storage_root=storage_root,
+                    cleanup_inputs=cleanup_inputs_after_analysis,
+                    tumor_runner=tumor_runner,
+                    anatomy_runner=anatomy_runner,
+                    worker_id=worker_id,
+                    lease_seconds=executor.lease_seconds,
+                    lease_renewer=executor._renew_lease,
+                )
+        db.expire_all()
+        db.refresh(job)
         return _job_summary(job)
 
     @router.post("/analyze-nifti")
     @_apply_limit
     async def upload_and_analyze_nifti(
         request: Request,
-        background_tasks: BackgroundTasks,
         task: str = Form(default="tumor"),
         wait: bool = Query(default=False),
         t1: UploadFile | None = File(default=None),
         t1ce: UploadFile | None = File(default=None),
         t2: UploadFile | None = File(default=None),
         flair: UploadFile | None = File(default=None),
+        ct: UploadFile | None = File(default=None),
+        ct_hu_confirmed: bool = Form(default=False),
         ground_truth: UploadFile | None = File(default=None),
         files: list[UploadFile] = File(default=[]),
         patient_ref: str | None = Form(default=None, max_length=128),
@@ -428,9 +807,15 @@ def create_volumetric_router(
         factory = session_factory_getter()
         if db is None or factory is None:
             raise HTTPException(status_code=503, detail="Database is not configured.")
+        try:
+            ensure_storage_capacity(storage_root, LifecycleSettings.from_environment())
+        except StorageCapacityError as error:
+            raise HTTPException(status_code=507, detail=str(error)) from error
 
+        if ct is not None and not ct_hu_confirmed:
+            raise HTTPException(status_code=400, detail="Confirm CT intensities are in Hounsfield units.")
         explicit = {
-            k: v for k, v in {"T1": t1, "T1ce": t1ce, "T2": t2, "FLAIR": flair}.items() if v is not None
+            k: v for k, v in {"T1": t1, "T1ce": t1ce, "T2": t2, "FLAIR": flair, "CT": ct}.items() if v is not None
         }
         analysis_id = uuid.uuid4()
         try:
@@ -446,9 +831,19 @@ def create_volumetric_router(
         except MedicalValidationError as error:
             raise HTTPException(status_code=error.status_code, detail=str(error)) from error
 
-        if task in {"anatomy", "both"} and "T1" not in staged_files:
+        try:
+            _validate_task_inputs(task, staged_files)
+        except HTTPException:
             remove_analysis_storage(analysis_id, storage_root)
-            raise HTTPException(status_code=400, detail="Anatomical segmentation requires a T1 NIfTI upload.")
+            raise
+        if task in {"tumor", "both"} and tumor_runner is None:
+            try:
+                validate_tumor_inference_modalities(staged_files.keys())
+            except ServiceUnavailableError as error:
+                remove_analysis_storage(analysis_id, storage_root)
+                detail = str(error)
+                status_code = 400 if "Incomplete BraTS modalities" in detail else 503
+                raise HTTPException(status_code=status_code, detail=detail) from error
 
         job = VolumetricAnalysis(
             id=analysis_id,
@@ -473,17 +868,44 @@ def create_volumetric_router(
             raise HTTPException(status_code=503, detail="Could not persist analysis metadata.") from error
 
         if wait:
-            await anyio.to_thread.run_sync(
-                lambda: _execute_job_worker(
-                    analysis_id=job.id,
-                    task=task,
-                    session_factory=factory,
-                    storage_root=storage_root,
-                    cleanup_inputs=cleanup_inputs_after_analysis,
-                    tumor_runner=tumor_runner,
-                    anatomy_runner=anatomy_runner,
-                )
+            if executor is None:
+                raise HTTPException(status_code=503, detail="Job executor is unavailable.")
+            claimed = await anyio.to_thread.run_sync(
+                lambda: executor.claim_specific_job(job.id, task)
             )
+            if claimed is None:
+                async def _wait_for_existing_job() -> None:
+                    deadline = time.monotonic() + executor.lease_seconds
+                    while time.monotonic() < deadline:
+                        with factory() as wait_db:
+                            existing = wait_db.scalar(
+                                select(VolumetricAnalysis).where(VolumetricAnalysis.id == job.id)
+                            )
+                            if existing is not None and existing.status in {"completed", "failed"}:
+                                return
+                        await anyio.sleep(0.1)
+                    raise HTTPException(
+                        status_code=504,
+                        detail="Timed out waiting for the volumetric analysis.",
+                    )
+
+                await _wait_for_existing_job()
+            else:
+                claimed_job, worker_id = claimed
+                await anyio.to_thread.run_sync(
+                    lambda: _execute_job_worker(
+                        analysis_id=claimed_job.id,
+                        task=task,
+                        session_factory=factory,
+                        storage_root=storage_root,
+                        cleanup_inputs=cleanup_inputs_after_analysis,
+                        tumor_runner=tumor_runner,
+                        anatomy_runner=anatomy_runner,
+                        worker_id=worker_id,
+                        lease_seconds=executor.lease_seconds,
+                        lease_renewer=executor._renew_lease,
+                    )
+                )
             db.expire_all()
             refreshed = db.scalar(select(VolumetricAnalysis).where(VolumetricAnalysis.id == job.id))
             if refreshed is None:
@@ -494,16 +916,8 @@ def create_volumetric_router(
                 raise HTTPException(status_code=status_code, detail=err)
             return JSONResponse(status_code=200, content=_job_full_results(refreshed))
 
-        background_tasks.add_task(
-            _execute_job_worker,
-            analysis_id=job.id,
-            task=task,
-            session_factory=factory,
-            storage_root=storage_root,
-            cleanup_inputs=cleanup_inputs_after_analysis,
-            tumor_runner=tumor_runner,
-            anatomy_runner=anatomy_runner,
-        )
+        if executor is not None:
+            executor.wake()
         return JSONResponse(status_code=202, content=_job_summary(job))
 
     @router.get("/analyses")
@@ -665,7 +1079,7 @@ def create_volumetric_router(
         manifest["analysis_id"] = str(job.id)
         return JSONResponse(status_code=200, content=manifest)
 
-    @router.delete("/analyses/{analysis_id}", status_code=204)
+    @router.delete("/analyses/{analysis_id}", status_code=204, response_model=None)
     @_apply_limit
     def delete_volumetric_analysis(
         request: Request,

@@ -11,9 +11,10 @@ import {
 } from '../api/client'
 import { cacheSessionMriFiles } from '../utils/niftiReader'
 
-type UploadSlot = 't1' | 't1ce' | 't2' | 'flair' | 'ground_truth'
+type UploadSlot = 't1' | 't1ce' | 't2' | 'flair' | 'ct' | 'ground_truth'
 
 const SLOT_META: { key: UploadSlot; label: string; hint: string; modalityKey?: 'T1' | 'T1ce' | 'T2' | 'FLAIR' }[] = [
+  { key: 'ct', label: 'Non-contrast head CT', hint: '3D NIfTI with Hounsfield-unit intensities' },
   { key: 't1', label: 'T1-weighted', hint: 'Required for anatomical segmentation', modalityKey: 'T1' },
   { key: 't1ce', label: 'T1ce / T1Gd', hint: 'Post-contrast enhancement (BraTS)', modalityKey: 'T1ce' },
   { key: 't2', label: 'T2-weighted', hint: 'Fluid / edema contrast (BraTS)', modalityKey: 'T2' },
@@ -30,6 +31,7 @@ export function NiftiUploadPage() {
   const navigate = useNavigate()
   const [files, setFiles] = useState<Partial<Record<UploadSlot, File>>>({})
   const [patientRef, setPatientRef] = useState('')
+  const [ctHuConfirmed, setCtHuConfirmed] = useState(false)
   const [task, setTask] = useState<VolumetricTask>('tumor')
   const [modelStatus, setModelStatus] = useState<VolumetricModelsStatusResponse | null>(null)
   const [uploadProgress, setUploadProgress] = useState(0)
@@ -67,10 +69,22 @@ export function NiftiUploadPage() {
 
   const modalityCount = ['t1', 't1ce', 't2', 'flair'].filter((k) => Boolean(files[k as UploadSlot])).length
   const hasT1 = Boolean(files.t1)
+  const tumorReady = modelStatus?.models.tumor_3d.available
+  const anatomyReady = modelStatus?.models.anatomy_3d.available
+  const selectedModelUnavailable = Boolean(modelStatus && (
+    task === 'ich' ? !modelStatus.models.ich_ct?.available :
+    (task !== 'anatomy' && !tumorReady) || (task !== 'tumor' && !anatomyReady)
+  ))
+  const missingModels = modelStatus ? [
+    ...(task !== 'ich' && task !== 'anatomy' && !tumorReady ? [{ name: 'Tumour', file: modelStatus.models.tumor_3d.checkpoint, setting: 'MODEL_3D_PATH' }] : []),
+    ...(task !== 'ich' && task !== 'tumor' && !anatomyReady ? [{ name: 'Anatomy', file: modelStatus.models.anatomy_3d.checkpoint, setting: 'MODEL_ANATOMY_PATH' }] : []),
+    ...(task === 'ich' && !modelStatus.models.ich_ct?.available ? [{ name: 'CT haemorrhage', file: modelStatus.models.ich_ct?.checkpoint ?? 'instance_ct_ich_unet.pt', setting: 'MODEL_ICH_PATH' }] : []),
+  ] : []
   const canSubmit =
     phase === 'idle' &&
-    modalityCount > 0 &&
-    ((task === 'tumor') || hasT1)
+    (task === 'ich' ? Boolean(files.ct && ctHuConfirmed) : task === 'anatomy' ? hasT1 : modalityCount === 4) &&
+    !selectedModelUnavailable &&
+    (task === 'tumor' || task === 'ich' || hasT1)
 
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault()
@@ -79,7 +93,7 @@ export function NiftiUploadPage() {
     setUploadProgress(0)
     setPhase('uploading')
     try {
-      const uploaded = await uploadNiftiScans(files, patientRef, setUploadProgress)
+      const uploaded = await uploadNiftiScans(files, patientRef, setUploadProgress, ctHuConfirmed)
       // Cache user's in-session local MRI files strictly in memory for orthogonal slice preview.
       const sessionFiles: Partial<Record<'T1' | 'T1ce' | 'T2' | 'FLAIR', File>> = {}
       SLOT_META.forEach(({ key, modalityKey }) => {
@@ -96,30 +110,34 @@ export function NiftiUploadPage() {
     }
   }
 
-  const tumorReady = modelStatus?.models.tumor_3d.available
-  const anatomyReady = modelStatus?.models.anatomy_3d.available
-
   return (
     <div className="page-narrow twin-upload-page">
       <div className="page-heading">
         <span className="eyebrow">3D DIGITAL TWIN · NIFTI PIPELINE</span>
-        <h1>Upload patient MRI volumes</h1>
+        <h1>Upload brain imaging volumes</h1>
         <p>
-          Upload co-registered 3D NIfTI scans (<code>.nii</code> or <code>.nii.gz</code>) for patient-specific
-          tumour and anatomical segmentation, physical volume measurement, and 3D surface reconstruction.
+          Upload 3D NIfTI scans (<code>.nii</code> or <code>.nii.gz</code>) for research segmentation,
+          physical volume measurement, and 3D surface reconstruction. MRI sequences must be co-registered.
         </p>
+          <p>CT haemorrhage uses a separate non-contrast CT model. CT tumour detection and single X-ray images are unsupported.</p>
       </div>
 
       {modelStatus && (
         <div className="twin-model-strip" role="status">
-          <span className={`twin-model-pill ${tumorReady ? 'ready' : 'unavailable'}`}>
+          {(task === 'tumor' || task === 'both') && <span className={`twin-model-pill ${tumorReady ? 'ready' : 'unavailable'}`}>
             {tumorReady ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
-            3D BraTS Tumour: {tumorReady ? modelStatus.models.tumor_3d.version : 'Checkpoint not loaded'}
-          </span>
-          <span className={`twin-model-pill ${anatomyReady ? 'ready' : 'unavailable'}`}>
+            3D BraTS Tumour: {tumorReady ? 'Model file found' : 'Model file missing'}
+          </span>}
+          {(task === 'anatomy' || task === 'both') && <span className={`twin-model-pill ${anatomyReady ? 'ready' : 'unavailable'}`}>
             {anatomyReady ? <CheckCircle2 size={14} /> : <AlertCircle size={14} />}
-            3D Anatomy: {anatomyReady ? modelStatus.models.anatomy_3d.version : 'Checkpoint not loaded'}
-          </span>
+            3D Anatomy: {anatomyReady ? 'Model file found' : 'Model file missing'}
+          </span>}
+          {task === 'ich' && <span className={`twin-model-pill ${modelStatus.models.ich_ct?.available ? 'ready' : 'unavailable'}`}>
+            CT haemorrhage: {modelStatus.models.ich_ct?.available ? 'Model file found' : 'Model file missing'}
+          </span>}
+          {task === 'tumor' && <span className={`twin-model-pill ${modelStatus.models.brain_context?.available ? 'ready' : 'unavailable'}`}>
+            Brain surface: {modelStatus.models.brain_context?.available ? 'Atlas available' : 'Atlas unavailable'}
+          </span>}
         </div>
       )}
 
@@ -127,6 +145,19 @@ export function NiftiUploadPage() {
         <div className="error-banner" role="alert">
           <AlertCircle size={19} />
           <div><strong>Upload failed</strong><p>{error}</p></div>
+        </div>
+      )}
+
+      {selectedModelUnavailable && (
+        <div className="short-scan-notice" role="status">
+          <AlertCircle size={17} />
+          <div>
+            <strong>Selected task needs trained 3D model files</strong>
+            {missingModels.map(model => (
+              <p key={model.setting}>{model.name} requires <code>{model.file}</code>. Place the compatible trained file at the configured location or set <code>{model.setting}</code> to its path, then restart the backend.</p>
+            ))}
+            <p>The included 2D model cannot replace these files. See <code>IMAGING_WORKFLOW.md</code> for setup.</p>
+          </div>
         </div>
       )}
 
@@ -144,23 +175,23 @@ export function NiftiUploadPage() {
           </label>
           <fieldset className="twin-task-group">
             <legend>Segmentation task</legend>
-            {(['tumor', 'anatomy', 'both'] as const).map((option) => (
+            {(['tumor', 'anatomy', 'both', 'ich'] as const).map((option) => (
               <label key={option} className={`twin-task-option ${task === option ? 'selected' : ''}`}>
                 <input
                   type="radio"
                   name="task"
                   value={option}
                   checked={task === option}
-                  onChange={() => setTask(option)}
+                  onChange={() => { setTask(option); setFiles({}); setCtHuConfirmed(false); setError(null) }}
                 />
-                <strong>{option === 'tumor' ? 'Tumour (BraTS)' : option === 'anatomy' ? 'Brain anatomy' : 'Both (combined 3D)'}</strong>
+                <strong>{option === 'tumor' ? 'Tumour (BraTS)' : option === 'anatomy' ? 'Brain anatomy' : option === 'ich' ? 'CT haemorrhage' : 'Both (combined 3D)'}</strong>
               </label>
             ))}
           </fieldset>
         </div>
 
         <div className="twin-slot-grid">
-          {SLOT_META.map(({ key, label, hint }) => {
+          {SLOT_META.filter(({ key }) => task === 'ich' ? key === 'ct' : key !== 'ct').map(({ key, label, hint }) => {
             const file = files[key]
             const requiredHint = (task === 'anatomy' || task === 'both') && key === 't1'
             return (
@@ -191,8 +222,16 @@ export function NiftiUploadPage() {
           })}
         </div>
 
+        {task === 'ich' && <label><input type="checkbox" checked={ctHuConfirmed} onChange={e => setCtHuConfirmed(e.target.checked)} /> I confirm the CT voxel intensities are in Hounsfield units.</label>}
+
         {(task === 'anatomy' || task === 'both') && !hasT1 && (
           <p className="twin-hint-warn">Anatomical segmentation requires a T1-weighted NIfTI volume.</p>
+        )}
+        {(task === 'tumor' || task === 'both') && modalityCount < 4 && (
+          <p className="twin-hint-warn">Tumour segmentation requires T1, T1ce, T2 and FLAIR for the current research model.</p>
+        )}
+        {(task === 'tumor' || task === 'both') && (
+          <p className="muted-copy">The model estimates tumour regions on four co-registered, skull-stripped MRI sequences. The brain surface is an approximate atlas overlay. Histological tumour type is not determined.</p>
         )}
 
         {phase !== 'idle' && (
@@ -209,6 +248,7 @@ export function NiftiUploadPage() {
 
         <div className="twin-upload-actions">
           <Link to="/twin/history" className="button button-secondary">View 3D history</Link>
+          <Link to="/twin/example" className="button button-secondary">View research example</Link>
           <button type="submit" className="button button-primary" disabled={!canSubmit}>
             {phase === 'idle' ? 'Upload & run 3D analysis' : 'Processing…'}
           </button>

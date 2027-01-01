@@ -59,14 +59,26 @@ export function ReportPage() {
             <tbody>
               {result.regions.map((region) => (
                 <tr key={region}><td><span className={`region-swatch report-swatch ${region === 'Necrotic core' ? 'blue' : region === 'Edema' ? 'yellow' : 'crimson'}`} />{region}</td>
-                  <td>{(result.volume_breakdown_cm3[region] ?? 0).toFixed(3)} cm³</td>
+                  <td>{result.physical_measurements_available
+                    ? `${(result.volume_breakdown_cm3?.[region] ?? 0).toFixed(3)} cm³`
+                    : `${(result.tumor_pixel_breakdown?.[region] ?? 0).toLocaleString()} pixels`}</td>
                   {result.dice_vs_ground_truth !== null && <td>{result.dice_vs_ground_truth[region] === undefined ? '—' : `${(result.dice_vs_ground_truth[region] * 100).toFixed(1)}%`}</td>}
                 </tr>
               ))}
-              <tr className="total-row"><td>Total volume</td><td>{result.volume_cm3.toFixed(3)} cm³</td>{result.dice_vs_ground_truth !== null && <td>—</td>}</tr>
+              <tr className="total-row">
+                <td>{result.physical_measurements_available ? 'Total volume' : 'Total segmented pixels'}</td>
+                <td>{result.physical_measurements_available
+                  ? `${result.volume_cm3?.toFixed(3) ?? 'Unavailable'}${result.volume_cm3 !== null ? ' cm³' : ''}`
+                  : result.tumor_pixel_count.toLocaleString()}</td>
+                {result.dice_vs_ground_truth !== null && <td>—</td>}
+              </tr>
             </tbody>
           </table>
         </section>
+
+        {!result.physical_measurements_available && (
+          <p className="muted-copy">Physical volume unavailable: {result.physical_measurements_reason}</p>
+        )}
 
         <section className="report-metrics">
           {result.confidence !== null && <div><span>Mean segmentation confidence</span><strong>{(result.confidence * 100).toFixed(1)}%</strong><small>Probability within predicted tumor region</small></div>}

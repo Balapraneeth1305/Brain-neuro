@@ -4,6 +4,7 @@ import {
   getSessionMriFiles,
   parseNiftiBuffer,
   parseNiftiFile,
+  PreviewUnavailableError,
   type ParsedNiftiVolume,
 } from '../utils/niftiReader'
 
@@ -156,7 +157,9 @@ export function NiftiSliceViewer({ analysisId, tumorMaskUrl, anatomyMaskUrl }: N
   const [tumorMask, setTumorMask] = useState<ParsedNiftiVolume | null>(null)
   const [anatomyMask, setAnatomyMask] = useState<ParsedNiftiVolume | null>(null)
   const [modalityName, setModalityName] = useState<string>('')
-  const [loading, setLoading] = useState(true)
+  const requestKey = JSON.stringify([analysisId, tumorMaskUrl, anatomyMaskUrl])
+  const [completedRequest, setCompletedRequest] = useState<string | null>(null)
+  const loading = completedRequest !== requestKey
   const [error, setError] = useState<string | null>(null)
 
   const [showTumor, setShowTumor] = useState(true)
@@ -169,8 +172,6 @@ export function NiftiSliceViewer({ analysisId, tumorMaskUrl, anatomyMaskUrl }: N
   useEffect(() => {
     const controller = new AbortController()
     let active = true
-    setLoading(true)
-    setError(null)
 
     async function load() {
       const localFiles = getSessionMriFiles(analysisId)
@@ -218,6 +219,7 @@ export function NiftiSliceViewer({ analysisId, tumorMaskUrl, anatomyMaskUrl }: N
       }
 
       if (!active) return
+      setError(null)
       setMri(loadedMri)
       setModalityName(loadedName)
       setTumorMask(loadedTumor)
@@ -235,17 +237,23 @@ export function NiftiSliceViewer({ analysisId, tumorMaskUrl, anatomyMaskUrl }: N
 
     load()
       .catch((err) => {
-        if (active && !controller.signal.aborted) setError(getApiErrorMessage(err))
+        if (active && !controller.signal.aborted) {
+          setError(
+            err instanceof PreviewUnavailableError
+              ? err.message
+              : getApiErrorMessage(err),
+          )
+        }
       })
       .finally(() => {
-        if (active) setLoading(false)
+        if (active) setCompletedRequest(requestKey)
       })
 
     return () => {
       active = false
       controller.abort()
     }
-  }, [analysisId, tumorMaskUrl, anatomyMaskUrl])
+  }, [analysisId, tumorMaskUrl, anatomyMaskUrl, requestKey])
 
   const refVol = mri ?? tumorMask ?? anatomyMask
 

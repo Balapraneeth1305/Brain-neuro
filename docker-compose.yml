@@ -14,19 +14,32 @@ services:
       ANALYSIS_STORAGE_DIR: /var/lib/neurotwin/analyses
       CLEANUP_INPUTS_AFTER_ANALYSIS: ${CLEANUP_INPUTS_AFTER_ANALYSIS:-true}
       MODEL_VERSION: ${MODEL_VERSION:-best_unet_brats.pt}
-      MODEL_3D_PATH: ${MODEL_3D_PATH:-/var/lib/neurotwin/models/brats_3d_unet.pt}
+      MODEL_3D_PATH: /var/lib/neurotwin/models/${MODEL_3D_FILENAME:-brats_3d_unet.pt}
       MODEL_3D_VERSION: ${MODEL_3D_VERSION:-brats_3d_unet.pt}
-      MODEL_ANATOMY_PATH: ${MODEL_ANATOMY_PATH:-/var/lib/neurotwin/models/anatomical_unet.pt}
+      MODEL_ANATOMY_PATH: /var/lib/neurotwin/models/${MODEL_ANATOMY_FILENAME:-anatomical_unet.pt}
       MODEL_ANATOMY_VERSION: ${MODEL_ANATOMY_VERSION:-anatomical_unet.pt}
+      MODEL_ICH_PATH: /var/lib/neurotwin/models/${MODEL_ICH_FILENAME:-instance_ct_ich_unet.pt}
+      MODEL_ICH_VERSION: ${MODEL_ICH_VERSION:-instance_ct_ich_unet.pt}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
       SENTRY_DSN: ${SENTRY_DSN:-}
       SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-production}
+      JOB_LEASE_SECONDS: ${JOB_LEASE_SECONDS:-3600}
+      JOB_POLL_SECONDS: ${JOB_POLL_SECONDS:-1}
+      ABANDONED_UPLOAD_HOURS: ${ABANDONED_UPLOAD_HOURS:-24}
+      FAILED_JOB_RETENTION_HOURS: ${FAILED_JOB_RETENTION_HOURS:-72}
+      COMPLETED_RESULT_RETENTION_HOURS: ${COMPLETED_RESULT_RETENTION_HOURS:-720}
+      TEMP_ARTIFACT_RETENTION_HOURS: ${TEMP_ARTIFACT_RETENTION_HOURS:-24}
+      STORAGE_CLEANUP_INTERVAL_SECONDS: ${STORAGE_CLEANUP_INTERVAL_SECONDS:-3600}
+      STORAGE_CLEANUP_DRY_RUN: ${STORAGE_CLEANUP_DRY_RUN:-false}
+      STORAGE_MIN_FREE_BYTES: ${STORAGE_MIN_FREE_BYTES:-1073741824}
+      STORAGE_MAX_USED_BYTES: ${STORAGE_MAX_USED_BYTES:-0}
       WEB_CONCURRENCY: "1"
       MAX_CONCURRENCY: "4"
     expose:
       - "8000"
     volumes:
       - analysis-data:/var/lib/neurotwin/analyses
+      - ${MODEL_HOST_DIR:-./models}:/var/lib/neurotwin/models:ro
     tmpfs:
       - /tmp:size=1g,mode=1777
     security_opt:

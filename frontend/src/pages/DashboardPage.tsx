@@ -48,9 +48,11 @@ export function DashboardPage() {
 
       <div className="workstation-summary">
         <div><span className="summary-icon"><Layers3 size={17} /></span><span><strong>{result.slice_count}</strong><small>scanned slices</small></span></div>
-        <div><span className="summary-icon crimson-icon"><Rotate3D size={17} /></span><span><strong>{result.volume_cm3.toFixed(3)} cm³</strong><small>segmented volume</small></span></div>
+        <div><span className="summary-icon crimson-icon"><Rotate3D size={17} /></span><span><strong>{result.physical_measurements_available
+          ? `${result.volume_cm3?.toFixed(3) ?? 'Unavailable'}${result.volume_cm3 !== null ? ' cm³' : ''}`
+          : `${result.tumor_pixel_count.toLocaleString()} pixels`}</strong><small>{result.physical_measurements_available ? 'segmented volume' : 'physical volume unavailable'}</small></span></div>
         <div><span className={`summary-status ${result.tumor_detected ? 'is-detected' : ''}`} /><span><strong>{result.tumor_detected ? 'Regions detected' : 'No regions detected'}</strong><small>segmentation result</small></span></div>
-        {result.tumor_centroid !== null && <div><span className="summary-icon"><CircleHelp size={17} /></span><span><strong>{result.tumor_centroid.map((value) => Math.round(value)).join(', ')}</strong><small>centroid · x, y, slice</small></span></div>}
+        {result.tumor_centroid !== null && <div><span className="summary-icon"><CircleHelp size={17} /></span><span><strong>{result.tumor_centroid.map((value) => Math.round(value)).join(', ')}</strong><small>pixel centroid · x, y, slice</small></span></div>}
       </div>
 
       {result.slice_count < 40 && (

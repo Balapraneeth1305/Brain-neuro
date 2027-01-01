@@ -26,6 +26,7 @@ from tumor_segmentation_3d import (
     restore_regions_to_source,
     save_brats_nifti_mask,
     tumor_region_metrics,
+    validate_checkpoint_missing_modality_support,
 )
 
 
@@ -105,6 +106,7 @@ def main() -> int:
                 for name, path in provided_paths.items()
             }
 
+        validate_checkpoint_missing_modality_support(config, source_modalities.keys())
         if prepared["modalities_missing"] and not config.get("missing_modality_training_enabled", False):
             print(
                 "WARNING: Modalities missing "

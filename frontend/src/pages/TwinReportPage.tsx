@@ -12,13 +12,16 @@ import {
 
 export function TwinReportPage() {
   const { analysisId = '' } = useParams<{ analysisId: string }>()
+  return <TwinReport key={analysisId} analysisId={analysisId} />
+}
+
+function TwinReport({ analysisId }: { analysisId: string }) {
   const [results, setResults] = useState<VolumetricAnalysisResults | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
     let active = true
-    setLoading(true)
     getVolumetricResults(analysisId)
       .then((data) => {
         if (active) setResults(data)
@@ -72,6 +75,7 @@ export function TwinReportPage() {
 
   const tumor = (results.tumor_results ?? null) as TumorResultsPayload | null
   const anatomy = (results.anatomy_results ?? null) as AnatomyResultsPayload | null
+  const ich = results.ich_results
   const metrics = (results.metrics_vs_ground_truth ?? null) as TumorMetricsReport | null
   const anatomyEntries = Object.entries(anatomy?.structures ?? {}).sort((a, b) => b[1].volume_mm3 - a[1].volume_mm3)
 
@@ -117,9 +121,18 @@ export function TwinReportPage() {
           <div><span>Model version(s)</span><strong>{Object.values(results.model_versions).join(', ') || '—'}</strong></div>
         </section>
 
+        {ich && (
+          <section className="report-section">
+            <h2>CT haemorrhage measurements</h2>
+            <p>Predicted volume {ich.volume_cm3.toFixed(3)} cm³ ({ich.volume_mm3.toFixed(1)} mm³)</p>
+            <p>Segmented voxels {ich.voxel_count.toLocaleString()}</p>
+          </section>
+        )}
+
         {tumor && (
           <section className="report-section">
             <h2>Tumour volume measurements</h2>
+            <p>Tumour subtype {tumor.tumor_subtype ?? 'not determined by this segmentation model'}.</p>
             <table className="report-table">
               <thead><tr><th>Sub-region</th><th>Volume (cm³)</th><th>Volume (mm³)</th></tr></thead>
               <tbody>

@@ -16,6 +16,7 @@ from tumor_segmentation_3d import (
     calculate_tumor_volumes,
     load_brats_manifest,
     load_individual_modality_paths,
+    load_prepared_case,
     normalize_modality_volume,
     preprocess_modality_dict,
     regions_to_brats_label_map,
@@ -23,6 +24,7 @@ from tumor_segmentation_3d import (
     save_brats_nifti_mask,
     tumor_region_metrics,
     validate_brats_label_array,
+    validate_checkpoint_missing_modality_support,
 )
 
 
@@ -78,6 +80,95 @@ def test_normalize_modality_volume_is_zero_preserving() -> None:
 
     with pytest.raises(BratsDataError, match="all zero"):
         normalize_modality_volume(np.zeros((2, 2, 2), dtype=np.float32))
+
+
+def test_tracked_2d_checkpoint_is_rejected_by_3d_loader() -> None:
+    pytest.importorskip("torch")
+    checkpoint = Path(__file__).resolve().parent.parent / "best_unet_brats.pt"
+    if not checkpoint.is_file():
+        pytest.skip("Legacy 2D checkpoint is not present.")
+
+    from tumor_segmentation_3d import load_brats_checkpoint
+
+    with pytest.raises(BratsDataError, match="missing its required 'config'"):
+        load_brats_checkpoint(checkpoint, "cpu")
+
+
+def test_prepared_channel_order_must_match_brats_contract(tmp_path: Path) -> None:
+    shape = (8, 8, 8)
+    image = np.arange(np.prod(shape) * 4, dtype=np.float32).reshape((*shape, 4))
+    label = np.zeros(shape, dtype=np.int16)
+    affine = np.eye(4)
+    image_path = tmp_path / "wrong_order.nii.gz"
+    label_path = tmp_path / "labels.nii.gz"
+    metadata_path = tmp_path / "metadata.json"
+
+    img = nib.Nifti1Image(image, affine)
+    img.header.set_xyzt_units("mm")
+    lbl = nib.Nifti1Image(label, affine)
+    lbl.header.set_xyzt_units("mm")
+    nib.save(img, str(image_path))
+    nib.save(lbl, str(label_path))
+    metadata_path.write_text(
+        json.dumps({"modalities_in_channel_order": ["T1", "T2", "T1ce", "FLAIR"]}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(BratsDataError, match="modality order mismatch"):
+        load_prepared_case(image_path, metadata_path, label_path=label_path)
+
+
+def test_training_preprocessing_matches_individual_modality_inference(tmp_path: Path) -> None:
+    shape = (8, 8, 8)
+    affine = np.eye(4)
+    grid = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+    modalities = {
+        name: (grid * (index + 1) + index * 100).astype(np.float32)
+        for index, name in enumerate(MODALITIES)
+    }
+    for volume in modalities.values():
+        volume[0, :, :] = 0
+
+    modality_paths: dict[str, Path] = {}
+    for name, volume in modalities.items():
+        path = tmp_path / f"{name}.nii.gz"
+        _save_nifti(path, volume, affine)
+        modality_paths[name] = path
+
+    image_path = tmp_path / "prepared_images.nii.gz"
+    _save_nifti(image_path, np.stack([modalities[name] for name in MODALITIES], axis=-1), affine)
+    metadata_path = tmp_path / "prepared_metadata.json"
+    metadata_path.write_text(
+        json.dumps({"modalities_in_channel_order": list(MODALITIES)}),
+        encoding="utf-8",
+    )
+
+    training_input, _ = load_prepared_case(image_path, metadata_path)
+    inference_input, _ = load_individual_modality_paths(modality_paths)
+
+    assert training_input["modalities_provided"] == list(MODALITIES)
+    assert inference_input["modalities_provided"] == list(MODALITIES)
+    assert np.array_equal(training_input["image"], inference_input["image"])
+
+
+def test_checkpoint_missing_modality_support_is_explicit_and_strict() -> None:
+    no_dropout = {
+        "missing_modality_training_enabled": False,
+        "modality_dropout_prob": 0.0,
+    }
+    with pytest.raises(BratsDataError, match="does not explicitly declare"):
+        validate_checkpoint_missing_modality_support(no_dropout, ("T1", "T1ce", "T2"))
+
+    with_dropout = {
+        "missing_modality_training_enabled": True,
+        "modality_dropout_prob": 0.25,
+    }
+    supported, missing = validate_checkpoint_missing_modality_support(
+        with_dropout,
+        ("T1", "T1ce", "T2"),
+    )
+    assert supported is True
+    assert missing == ["FLAIR"]
 
 
 def test_preprocess_preserves_ras_1mm_identity_and_handles_missing_modality() -> None:

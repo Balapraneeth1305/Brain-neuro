@@ -18,15 +18,15 @@ export function TwinHistoryPage() {
   const [page, setPage] = useState(1)
   const [taskFilter, setTaskFilter] = useState<VolumetricTask | ''>('')
   const [statusFilter, setStatusFilter] = useState<VolumetricStatus | ''>('')
-  const [loading, setLoading] = useState(true)
   const [deletingId, setDeletingId] = useState<string | null>(null)
   const [error, setError] = useState('')
   const [reloadKey, setReloadKey] = useState(0)
+  const requestKey = JSON.stringify([page, taskFilter, statusFilter, reloadKey])
+  const [completedRequest, setCompletedRequest] = useState<string | null>(null)
+  const loading = completedRequest !== requestKey
 
   useEffect(() => {
     let active = true
-    setLoading(true)
-    setError('')
     getVolumetricHistory(
       page,
       PAGE_SIZE,
@@ -35,6 +35,7 @@ export function TwinHistoryPage() {
     )
       .then((res) => {
         if (!active) return
+        setError('')
         setItems((prev) => (page === 1 ? res.items : [...prev, ...res.items]))
         setTotal(res.total)
       })
@@ -42,12 +43,12 @@ export function TwinHistoryPage() {
         if (active) setError(getApiErrorMessage(err))
       })
       .finally(() => {
-        if (active) setLoading(false)
+        if (active) setCompletedRequest(requestKey)
       })
     return () => {
       active = false
     }
-  }, [page, taskFilter, statusFilter, reloadKey])
+  }, [page, taskFilter, statusFilter, requestKey])
 
   async function handleDelete(item: VolumetricAnalysisSummary) {
     if (!window.confirm('Delete this 3D analysis and its generated mask artifacts?')) return
@@ -85,6 +86,7 @@ export function TwinHistoryPage() {
           <option value="tumor">Tumour</option>
           <option value="anatomy">Anatomy</option>
           <option value="both">Both</option>
+          <option value="ich">CT haemorrhage</option>
         </select>
         <select
           aria-label="Filter by status"
@@ -101,7 +103,7 @@ export function TwinHistoryPage() {
         <span className="muted-copy">{total} total</span>
       </div>
 
-      {error && (
+      {error && !loading && (
         <div className="error-banner" role="alert">
           <AlertCircle size={19} />
           <div><strong>Could not load history</strong><p>{error}</p></div>

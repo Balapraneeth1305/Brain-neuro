@@ -1,4 +1,6 @@
 import json
+import sys
+from types import ModuleType
 
 import nibabel as nib
 import numpy as np
@@ -12,12 +14,28 @@ from anatomical_segmentation import (
     map_anatomical_labels,
     normalize_mri,
     _prepare_pair,
+    evaluate_volume,
+    infer_volume,
     restore_prediction_to_source,
     save_source_space_mask,
     segmentation_metrics,
     structure_volume_summary,
 )
 from train_anatomical import _validate_label_provenance
+
+
+def test_tracked_2d_checkpoint_is_rejected_by_anatomical_loader(tmp_path) -> None:
+    pytest.importorskip("torch")
+    from pathlib import Path
+
+    checkpoint = Path(__file__).resolve().parent.parent / "best_unet_brats.pt"
+    if not checkpoint.is_file():
+        pytest.skip("Legacy 2D checkpoint is not present.")
+
+    from infer_anatomical import load_model
+
+    with pytest.raises(AnatomicalDataError, match="missing its model configuration"):
+        load_model(checkpoint, "cpu")
 
 
 def test_maps_selected_aseg_labels_and_ignores_other_structures() -> None:
@@ -115,6 +133,49 @@ def test_prepares_t1_from_channel_last_nifti_and_resamples_labels_nearest(tmp_pa
     assert image.ndim == 3 and labels.shape == image.shape
     assert np.unique(labels).tolist() == [0, LABEL_TO_CLASS[17]]
     assert source.shape == (*shape, 2)
+
+
+def test_training_and_inference_use_identical_t1_preprocessing(tmp_path, monkeypatch) -> None:
+    torch = pytest.importorskip("torch")
+    from anatomical_segmentation import LABEL_IDS
+
+    shape = (8, 8, 8)
+    affine = np.eye(4)
+    image_data = np.arange(np.prod(shape), dtype=np.float32).reshape(shape) + 1
+    image_path = tmp_path / "t1.nii.gz"
+    image = nib.Nifti1Image(image_data, affine)
+    image.header.set_xyzt_units("mm")
+    nib.save(image, str(image_path))
+
+    label_data = np.zeros(shape, dtype=np.int16)
+    label_data[2:5, 2:5, 2:5] = 2
+    label_path = tmp_path / "aseg.nii.gz"
+    label = nib.Nifti1Image(label_data, affine)
+    label.header.set_xyzt_units("mm")
+    nib.save(label, str(label_path))
+    metadata_path = tmp_path / "metadata.json"
+    metadata_path.write_text("{}", encoding="utf-8")
+
+    captured_inputs = []
+
+    def capture_sliding_window_input(inputs, **kwargs):
+        captured_inputs.append(inputs.detach().cpu().numpy()[0, 0].copy())
+        return torch.zeros(
+            (inputs.shape[0], len(LABEL_IDS), *inputs.shape[2:]),
+            device=inputs.device,
+        )
+
+    monai_module = ModuleType("monai")
+    inferers_module = ModuleType("monai.inferers")
+    inferers_module.sliding_window_inference = capture_sliding_window_input
+    monkeypatch.setitem(sys.modules, "monai", monai_module)
+    monkeypatch.setitem(sys.modules, "monai.inferers", inferers_module)
+    training_input, _, _, _ = _prepare_pair(image_path, label_path, metadata_path)
+    infer_volume(None, image_path, metadata_path, shape, "cpu")
+    evaluate_volume(None, image_path, label_path, metadata_path, shape, "cpu")
+
+    assert np.array_equal(captured_inputs[0], training_input)
+    assert np.array_equal(captured_inputs[1], training_input)
 
 
 def test_derived_label_training_requires_explicit_acknowledgement() -> None:

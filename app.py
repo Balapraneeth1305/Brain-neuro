@@ -37,7 +37,7 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
 from database import SessionLocal, engine, get_db
-from models import Analysis, AnalysisSlice, ApiKey
+from models import Analysis, AnalysisSlice, ApiKey, legacy_measurement_summary
 from segmentation_service import get_model_availability
 from volumetric_router import create_volumetric_router
 
@@ -89,7 +89,6 @@ if os.getenv("SENTRY_DSN"):
 MODALITIES = ["T1", "T1ce", "T2", "FLAIR"]
 REGIONS = ["Necrotic core", "Edema", "Enhancing"]
 REGION_COLORS = [(30, 144, 255), (255, 200, 0), (200, 30, 58)]
-VOXEL_MM3 = 1.0
 THRESH = 0.5
 MAX_POINTS = 4000
 MAX_FILES = 200
@@ -202,6 +201,23 @@ limiter = Limiter(key_func=_rate_limit_key)
 app = FastAPI(title="NeuroTwin-3D API")
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+
+
+@app.on_event("startup")
+async def log_3d_model_availability() -> None:
+    """Report missing 3D checkpoints clearly without blocking startup."""
+    for model_name, details in get_model_availability().items():
+        if details["available"]:
+            logger.info(
+                "3D model ready: %s at %s.",
+                model_name,
+                details["configured_path"],
+            )
+        else:
+            logger.warning(
+                "3D model unavailable: %s",
+                details["unavailable_reason"],
+            )
 
 allowed_origins = [
     origin.strip()
@@ -399,8 +415,7 @@ def _analysis_summary(analysis: Analysis) -> dict[str, Any]:
         "slice_count": analysis.slice_count,
         "tumor_detected": analysis.tumor_detected,
         "confidence": analysis.confidence,
-        "volume_cm3": analysis.volume_cm3,
-        "volume_breakdown_cm3": analysis.volume_breakdown,
+        **legacy_measurement_summary(analysis),
         "dice_vs_ground_truth": analysis.dice,
         "tumor_centroid": analysis.tumor_centroid,
         "model_version": analysis.model_version,
@@ -533,10 +548,17 @@ async def predict(
         points = points[random_generator.choice(len(points), MAX_POINTS, replace=False)]
     centroid = (centroid_sum / tumor_pixel_count).tolist() if tumor_pixel_count else None
 
-    breakdown = {
-        region: round(float(counts[index] * VOXEL_MM3 / 1000.0), 3)
+    pixel_breakdown = {
+        region: int(counts[index])
         for index, region in enumerate(REGIONS)
     }
+    total_pixel_count = int(counts.sum())
+    physical_measurements_available = False
+    physical_measurements_reason = (
+        "HDF5 2D slices do not contain validated voxel spacing or world-space affine geometry."
+    )
+    breakdown = None
+    total_volume = None
     confidence = (
         float(np.concatenate(probabilities_in_tumor).mean())
         if probabilities_in_tumor
@@ -547,19 +569,19 @@ async def predict(
         for index, region in enumerate(REGIONS)
         if dice_accumulator[index]
     } or None
-    total_volume = round(float(counts.sum() * VOXEL_MM3 / 1000.0), 3)
-
     analysis = Analysis(
         api_key_id=api_key.id,
         patient_ref=patient_ref.strip() if patient_ref and patient_ref.strip() else None,
         slice_count=len(slices),
         tumor_detected=bool(counts.sum() > 0),
         confidence=confidence,
-        volume_cm3=total_volume,
-        volume_breakdown=breakdown,
+        volume_cm3=0.0,
+        volume_breakdown=pixel_breakdown,
         dice=dice_result,
-        tumor_centroid=centroid,
+        tumor_centroid=None,
         model_version=MODEL_VERSION,
+        measurement_type="pixels",
+        physical_measurements_available=False,
     )
     try:
         db.add(analysis)
@@ -584,10 +606,16 @@ async def predict(
         "slice_count": len(slices),
         "tumor_detected": analysis.tumor_detected,
         "confidence": confidence,
+        "measurement_type": "pixels",
+        "physical_measurements_available": physical_measurements_available,
+        "physical_measurements_reason": physical_measurements_reason,
+        "tumor_pixel_count": total_pixel_count,
+        "tumor_pixel_breakdown": pixel_breakdown,
         "volume_cm3": total_volume,
         "volume_breakdown_cm3": breakdown,
         "dice_vs_ground_truth": dice_result,
-        "tumor_centroid": centroid,
+        "tumor_centroid": None,
+        "tumor_centroid_world": None,
         "tumor_points": points.tolist(),
         "image_size": [240, 240],
         "modalities": MODALITIES,
@@ -636,6 +664,7 @@ async def predict_3d(
         predict_brats_volume,
         restore_regions_to_source,
         tumor_region_metrics,
+        validate_checkpoint_missing_modality_support,
     )
     import nibabel as nib
 
@@ -662,6 +691,11 @@ async def predict_3d(
                 ground_truth.file.seek(0)
                 stream_upload_to_file(ground_truth.file, gt_path, max_bytes=MAX_NIFTI_FILE_BYTES)
                 validate_nifti_file_contents(gt_path, gt_ext)
+
+            validate_checkpoint_missing_modality_support(
+                config_3d,
+                modality_paths.keys(),
+            )
 
             target_spacing = tuple(float(v) for v in config_3d["target_spacing_mm"])
             interp_order = int(config_3d["interpolation_order"])
@@ -733,6 +767,8 @@ async def predict_3d(
         dice=payload["dice_vs_ground_truth"],
         tumor_centroid=payload["tumor_centroid"],
         model_version=MODEL_3D_VERSION,
+        measurement_type="physical",
+        physical_measurements_available=True,
     )
     try:
         db.add(analysis)
@@ -752,6 +788,13 @@ async def predict_3d(
         raise HTTPException(status_code=503, detail="Analysis completed, but results could not be saved.") from error
 
     payload["analysis_id"] = str(analysis.id)
+    payload["measurement_type"] = "physical"
+    payload["physical_measurements_available"] = True
+    payload["physical_measurements_reason"] = None
+    payload["tumor_pixel_count"] = sum(
+        slice_result["tumor_pixels"] for slice_result in payload["slices"]
+    )
+    payload["tumor_pixel_breakdown"] = None
     logger.info("Saved 3D BraTS analysis %s (%s slices).", analysis.id, payload["slice_count"])
     return payload
 
@@ -813,7 +856,7 @@ def get_analysis(
     }
 
 
-@app.delete("/analyses/{analysis_id}", status_code=204)
+@app.delete("/analyses/{analysis_id}", status_code=204, response_model=None)
 @limiter.limit("30/minute")
 def delete_analysis(
     request: Request,

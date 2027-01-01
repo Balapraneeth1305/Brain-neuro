@@ -1,8 +1,16 @@
 # NeuroTwin-3D
 
+For the configured local development setup, see [Local development](LOCAL_DEVELOPMENT.md).
+
+For the MRI upload-to-3D workflow, DICOM conversion, and current CT/X-ray limitations, see [Brain imaging workflow](IMAGING_WORKFLOW.md).
+
+For a separate research plan for CT and X-ray datasets, models, evaluation, and integration, see [CT/X-ray research roadmap](CT_XRAY_RESEARCH_ROADMAP.md).
+
 NeuroTwin-3D is a React/Vite MRI segmentation workstation backed by a FastAPI 2D U-Net. It segments the three configured regions; it does not classify tumor type and is not a diagnostic tool.
 
 ## Local setup
+
+For local development, SQLite is also supported. Set `DATABASE_URL=sqlite:///./.runtime/dev.db` in `.env` and run the migrations from the project root. PostgreSQL remains the recommended option for shared deployments.
 
 ### 1. PostgreSQL
 
@@ -22,7 +30,6 @@ Use Python 3.11. The model checkpoint `best_unet_brats.pt` must be in the projec
 py -3.11 -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
-python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
 python -m pip install -r requirements.txt
 python -m alembic upgrade head
 python create_api_key.py --name local-development
@@ -34,6 +41,8 @@ Copy the one-time API key printed by the CLI. It is stored in PostgreSQL only as
 ## Dataset preparation
 
 See [DATASETS.md](DATASETS.md) for official dataset sources, access terms, label provenance, pretrained anatomical segmentation options, registration guidance, and the local preparation workflow.
+
+For model-specific dataset/label requirements, preprocessing parity, hardware notes, reproducible training commands, and held-out evaluation, see [3D research training workflow](TRAINING_WORKFLOW.md).
 
 The preparation command validates local 3D NIfTI/MGH/MGZ inputs, checks modality/label geometry, preserves affine and spacing metadata, and creates deterministic subject-level train/validation/test splits. It does not download data or silently resample. Supply an authorized JSONL manifest and keep input data and derived files outside source control:
 
@@ -87,6 +96,21 @@ The frontend uses `VITE_API_URL` (default same-origin) and polls `/health` every
 | `CLEANUP_INPUTS_AFTER_ANALYSIS` | Backend | Remove staged source volumes after successful inference; default is `true` |
 | `MODEL_PATH` | Backend | Checkpoint path; defaults to `best_unet_brats.pt` beside `app.py` |
 | `MODEL_VERSION` | Backend | Label persisted with analysis results and returned by health |
+| `MODEL_HOST_DIR` | Docker Compose | Host directory containing external 3D checkpoints; mounted read-only at `/var/lib/neurotwin/models`; default `./models` |
+| `MODEL_3D_FILENAME` | Docker Compose | Filename of the external 3D BraTS tumour checkpoint in `MODEL_HOST_DIR`; default `brats_3d_unet.pt` |
+| `MODEL_ANATOMY_FILENAME` | Docker Compose | Filename of the external 3D anatomical checkpoint in `MODEL_HOST_DIR`; default `anatomical_unet.pt` |
+| `MODEL_3D_PATH` | Backend / local process | Container or local absolute/relative path to the 3D tumour checkpoint; Docker Compose derives this from `MODEL_HOST_DIR` and `MODEL_3D_FILENAME` |
+| `MODEL_ANATOMY_PATH` | Backend / local process | Container or local absolute/relative path to the 3D anatomical checkpoint; Docker Compose derives this from `MODEL_HOST_DIR` and `MODEL_ANATOMY_FILENAME` |
+| `JOB_LEASE_SECONDS` | Backend | Processing lease duration before a crashed worker's job can be recovered; default `3600` |
+| `JOB_POLL_SECONDS` | Backend | Database queue polling interval for the worker thread; default `1` second |
+| `ABANDONED_UPLOAD_HOURS` | Backend | Age after which an unstarted `uploaded` record and its files are removed; default `24` |
+| `FAILED_JOB_RETENTION_HOURS` | Backend | Retention period for failed job records and files; default `72` |
+| `COMPLETED_RESULT_RETENTION_HOURS` | Backend | Retention period for completed records and artifacts; default `720` (30 days) |
+| `TEMP_ARTIFACT_RETENTION_HOURS` | Backend | Retention period for orphan temporary files/directories; default `24` |
+| `STORAGE_CLEANUP_INTERVAL_SECONDS` | Backend | Interval for automatic lifecycle cleanup; default `3600` |
+| `STORAGE_CLEANUP_DRY_RUN` | Backend | If true, report cleanup actions without deleting files or database rows; default `false` |
+| `STORAGE_MIN_FREE_BYTES` | Backend | Reject new uploads when filesystem free space is below this value; default `1073741824` (1 GiB) |
+| `STORAGE_MAX_USED_BYTES` | Backend | Optional managed-storage limit; `0` means no managed limit; default `0` |
 | `LOG_LEVEL` | Backend | Structured JSON log level; defaults to `INFO` |
 | `SENTRY_DSN` | Backend | Optional error-monitoring DSN; request/user/payload data and exception messages are removed before transmission |
 | `SENTRY_ENVIRONMENT` | Backend | Sentry environment label |
@@ -96,10 +120,120 @@ The frontend uses `VITE_API_URL` (default same-origin) and polls `/health` every
 
 Templates are in the root `.env.example` and `frontend/.env.example`. Never commit `.env` files or paste patient identifiers into environment variables.
 
+## Reproducible Python dependencies
+
+The project requires Python 3.11. Backend dependencies are pinned in `requirements.txt`; CPU PyTorch is pinned to `torch==2.6.0+cpu`. Training dependencies are pinned separately in `requirements-anatomical.txt` and `requirements-brats3d.txt`. DICOM conversion is isolated in `requirements-dicom.txt`.
+
+Create a clean backend environment with:
+
+```powershell
+py -3.11 -m venv .venv-clean
+.\.venv-clean\Scripts\Activate.ps1
+python -m pip install --upgrade pip setuptools wheel
+python -m pip install -r requirements-test.txt
+python verify_clean_environment.py --venv .venv-clean
+python -m pytest -q
+```
+
+For the Docker image, `Dockerfile` installs `requirements.txt` directly. DICOM support is not included unless the optional manifest is installed:
+
+```powershell
+python -m pip install -r requirements-dicom.txt
+```
+
+To update dependencies:
+
+1. Use Python 3.11 and a disposable virtual environment.
+2. Update only intentional versions in the appropriate profile.
+3. Resolve and test CPU PyTorch separately from CUDA/GPU development environments.
+4. Run `python verify_clean_environment.py`, backend tests, migration tests, frontend build, and Docker build.
+5. Record the reason for each version change and retain `frontend/package-lock.json` for npm reproducibility.
+
+Do not add `SimpleITK` to the normal backend image or requirements. It is optional and may be installed by local DICOM conversion users.
+
+## Application test workflow
+
+GitHub Actions runs the complete application checks with Python 3.11, synthetic imaging data, and temporary SQLite/PostgreSQL databases. It does not download patient scans or private model checkpoints.
+
+The backend job:
+
+- installs `requirements-test.txt`
+- applies and reverses migrations on a temporary SQLite database
+- applies migrations to a temporary PostgreSQL 16 service
+- runs the complete pytest suite
+
+The frontend job:
+
+- installs exactly `frontend/package-lock.json`
+- runs utility tests
+- runs the local Vite proxy health integration
+- compiles TypeScript
+- runs Oxlint
+- creates the Vite production build
+
+Run the same checks locally:
+
+```powershell
+# Python 3.11
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip setuptools wheel
+python -m pip install -r requirements-test.txt
+$env:DATABASE_URL = "sqlite:///C:/Brain-neuro/.runtime/ci-migration.db"
+New-Item -ItemType Directory -Force .runtime | Out-Null
+python -m alembic upgrade head
+python -m alembic current
+python -m alembic downgrade base
+python -m pytest -q
+
+# Frontend
+Set-Location C:\Brain-neuro\frontend
+npm ci --no-audit --no-fund
+npm test
+npx tsc -b
+npm run lint
+npm run build
+```
+
+## Final functional acceptance report
+
+### Passed
+
+- Full automated Python suite: 80 passed, 4 skipped.
+- Live Python 3.11 backend startup after migrations: passed.
+- Live health through Vite at `/health`: passed.
+- Live health reports database `ok` and missing 3D checkpoints clearly: passed.
+- Database follow-up on Python 3.11.12: PostgreSQL migration/workflow tests 2 passed; SQLite migration/API/job tests 11 passed, 1 PostgreSQL-only test skipped. See [LOCAL_DEVELOPMENT.md](LOCAL_DEVELOPMENT.md#database-migration-and-workflow-acceptance) for separate results and repeat commands.
+- MRI geometry and backend validation checks: 16 passed.
+- Synthetic mesh reconstruction and scene tests: 17 passed.
+- Job recovery and lifecycle cleanup tests: 8 passed.
+- Frontend utility/component tests: 10 passed.
+- Frontend TypeScript compilation: passed.
+- Frontend production build: passed.
+- Vite proxy reaches a temporary local health service and preserves health status: passed.
+
+### Failed
+
+- No functional failures remain in the executable local acceptance suite.
+
+### Untested or environment-dependent
+
+- Docker Compose startup could not be executed because Docker is unavailable in this runner.
+- Shared/production PostgreSQL was not exercised; migrations and the volumetric workflow were validated against a fresh disposable local PostgreSQL 19 database.
+- Compatible 3D tumour/anatomical checkpoints are missing. The workspace contains only `best_unet_brats.pt` (SHA-256 `52235C3D409A1B287151DA2A525D785179E0DAD4083E1ED9FDE069D3C56BA132`), which is a legacy 2D HDF5 UNet state dictionary. It has no 3D `config` and is rejected by both `load_brats_checkpoint()` and `load_model()`.
+- No `brats_3d_unet.pt` or `anatomical_unet.pt` is present, and no `models/` mount directory exists.
+- No project-level authorized/de-identified 3D MRI volume or MRI modality set is present. NIfTI files found under cached Python/package data are library test assets, not authorized patient data and are not used for inference.
+- Real model masking inference and generated patient meshes could not be run without the two compatible checkpoints and an authorized T1/T1ce/T2/FLAIR or T1 test volume.
+- Real GLB rendering in a browser is covered by build/component utilities but was not visually exercised in a WebGL browser session.
+- Real model-backed upload-to-3D workflow: blocked because no `brats_3d_unet.pt`, `anatomical_unet.pt`, or authorized/de-identified 3D MRI volume is present.
+- Rotation, zoom, camera reset, structure visibility, and live GLB mesh loading require a browser/WebGL session with real generated meshes and have not been visually exercised.
+- Clinical validation and CT/X-ray detection are not claimed. No CT or X-ray trained model, clinical evidence, or CT inference support is included.
+
 ## API and storage
 
 - `GET /health` is public and returns the model version and database status. It returns HTTP 503 when PostgreSQL is unavailable or not configured.
 - `POST /predict` accepts multiple `.h5` files using multipart field `files`, requires `X-API-Key`, and permits at most 200 files per request. Request bodies default to a 512 MiB maximum; override with `MAX_REQUEST_SIZE_BYTES` as needed.
+- The legacy `/predict` HDF5 workflow reports segmentation pixel counts. HDF5 slices do not supply validated spacing or world-space affine geometry, so `volume_cm3`, `volume_breakdown_cm3`, and world-space centroids are `null`/unavailable. 3D NIfTI workflows alone provide affine-derived physical volumes and world-space centroids.
 - `GET /analyses?page=1&page_size=20` lists the authenticated key's analyses, newest first. `page_size` is capped at 100.
 - `GET /analyses/{id}` returns stored summary and per-slice counts, without image payloads.
 - `DELETE /analyses/{id}` deletes a saved analysis and its slice rows.
@@ -110,10 +244,19 @@ Analysis history is scoped to the API key that created it. The database stores a
 
 ## Production deployment (Docker + managed PostgreSQL)
 
-The provider-neutral deployment uses the root `Dockerfile` for the API and `frontend/Dockerfile` for a static Nginx frontend/reverse proxy. The API is private to the Compose network; only the frontend port is published. Nginx forwards same-origin API requests, allows uploads up to 520 MiB at the edge (the backend enforces the stricter 512 MiB default), disables request buffering, and permits up to one hour for inference requests. The backend runs one Uvicorn worker to avoid duplicating model memory and executes CPU inference outside the async event loop. 3D jobs are queued as in-process background tasks and require the API container to remain running until they finish.
+The provider-neutral deployment uses the root `Dockerfile` for the API and `frontend/Dockerfile` for a static Nginx frontend/reverse proxy. The API is private to the Compose network; only the frontend port is published. Nginx forwards same-origin API requests, allows uploads up to 520 MiB at the edge (the backend enforces the stricter 512 MiB default), disables request buffering, and permits up to one hour for inference requests. The backend runs one Uvicorn worker to avoid duplicating model memory and executes CPU inference outside the async event loop. 3D jobs are claimed atomically in the database and use worker leases for restart recovery.
 
 1. Provision a managed PostgreSQL database with TLS, backups, and network access limited to the deployment host. Use a least-privileged application role and set `DATABASE_URL` to its TLS-enabled DSN.
 2. Copy `.env.example` to `.env`; set the real database URL and the exact public frontend origin in `ALLOWED_ORIGINS`. Keep `.env` private and supply `SENTRY_DSN` only when the monitoring project is approved for the environment.
+   For 3D MRI, place the externally trained checkpoints in a host directory and set `MODEL_HOST_DIR` in `.env`. The directory is mounted read-only at `/var/lib/neurotwin/models`. `MODEL_3D_FILENAME` and `MODEL_ANATOMY_FILENAME` must match the filenames inside that directory. Docker never substitutes `best_unet_brats.pt`, which is the separate 2D HDF5 model:
+
+   ```text
+   models/
+   |-- brats_3d_unet.pt
+   `-- anatomical_unet.pt
+   ```
+
+   The container paths are `/var/lib/neurotwin/models/brats_3d_unet.pt` and `/var/lib/neurotwin/models/anatomical_unet.pt` unless the filename variables are changed. Missing checkpoints do not stop the API from starting, but `/health` and `/api/v1/models/status` report them unavailable and 3D runs return a clear service-unavailable result.
 3. Apply migrations before starting the service:
 
    ```powershell
@@ -132,11 +275,36 @@ The provider-neutral deployment uses the root `Dockerfile` for the API and `fron
 5. Terminate HTTPS at a trusted host-level ingress/reverse proxy before exposing the app to the internet. The Compose frontend binds to loopback on port 8080 for this purpose; restrict access through the trusted ingress, enforce TLS to PostgreSQL, and do not publish port 8000.
 6. Verify the deployed frontend and API together by opening the HTTPS frontend, signing in with an operator key, checking that API status is online, and confirming an authenticated history request works. Check unauthenticated `GET /analyses` returns 401 and the public `/health` endpoint reports database status `ok`. Do not use patient scans in smoke tests.
 
+For exact local Compose acceptance commands covering read-only checkpoint mounts, frontend/backend health, model availability, and volumetric inference, see [LOCAL_DEVELOPMENT.md](./LOCAL_DEVELOPMENT.md#docker-compose-acceptance-procedure).
+
 Uploaded NIfTI files and derived meshes are never served as static web assets: they remain in the private `analysis-data` Docker volume and are only downloadable through authenticated, owner-scoped API routes. The volume is not a backup; arrange encrypted backups and a tested retention/deletion process. Use de-identified `patient_ref` values only. Uploads may temporarily occupy backend `/tmp`; this deployment mounts it as ephemeral, size-bounded storage. Successful 3D jobs remove their staged input files by default; failed jobs may retain them and require private cleanup.
 
 Logs are emitted as JSON to container stdout/stderr. When `SENTRY_DSN` is set, unhandled errors are sent to Sentry with request bodies, headers, user data, local variables, breadcrumbs, and exception messages removed. Review the monitoring vendor's data-processing terms and retention settings before enabling it. Sentry is optional; without it, use the platform's protected container logs and health checks.
 
-This Compose setup is intentionally single-instance: volumetric job execution uses process-local background tasks and artifacts use a local Docker volume. A restart can leave jobs marked queued/processing, and replicas do not share work or storage. For horizontal scaling or stronger job durability, add a durable external queue/worker and private shared object storage before scaling out.
+### Volumetric storage lifecycle
+
+The API periodically reconciles private analysis storage against database lifecycle states. The defaults are:
+
+- abandoned `uploaded` jobs: 24 hours
+- failed jobs: 72 hours
+- completed jobs and retained artifacts: 720 hours (30 days)
+- orphan temporary artifacts: 24 hours
+- cleanup interval: 3600 seconds
+- minimum free filesystem space: 1 GiB
+- managed storage limit: unlimited (`0`)
+
+Queued, processing, and lease-active jobs are always preserved. Completed results are preserved until their configured retention period expires. Failed-job inputs are removed immediately when `CLEANUP_INPUTS_AFTER_ANALYSIS=true`.
+
+Run a one-time cleanup from the project root:
+
+```powershell
+python cleanup_volumetric_storage.py --dry-run
+python cleanup_volumetric_storage.py
+```
+
+The default dry-run mode for the CLI is explicit with `--dry-run`; the worker dry-run behavior is controlled by `STORAGE_CLEANUP_DRY_RUN=true`. Set `STORAGE_MIN_FREE_BYTES` and `STORAGE_MAX_USED_BYTES` appropriately for the private Docker volume or host filesystem. New uploads return HTTP 507 when the configured free-space or managed-storage limit would be exceeded.
+
+This Compose setup is intentionally single-instance: volumetric jobs are recorded in the database and claimed atomically by a database-backed worker lease. A restart requeues stale processing jobs, but replicas do not share the local Docker artifact volume and should not run concurrently against the same local volume. For horizontal scaling, add private shared object/storage and one or more dedicated workers before scaling out.
 
 The included CPU checkpoint and anatomical model support are not evidence of clinical validation. Keep the service restricted to authorized research/engineering users and do not present, advertise, or use its output as a clinical diagnosis. Complete independent model validation and required regulatory, privacy, and security review before any clinical use.
 

@@ -43,6 +43,10 @@ const REGION_BAR_COLORS: Record<string, string> = {
 
 export function DigitalTwinPage() {
   const { analysisId = '' } = useParams<{ analysisId: string }>()
+  return <DigitalTwin key={analysisId} analysisId={analysisId} />
+}
+
+function DigitalTwin({ analysisId }: { analysisId: string }) {
   const [summary, setSummary] = useState<VolumetricAnalysisSummary | null>(null)
   const [results, setResults] = useState<VolumetricAnalysisResults | null>(null)
   const [loading, setLoading] = useState(true)
@@ -69,8 +73,6 @@ export function DigitalTwinPage() {
   }, [analysisId])
 
   useEffect(() => {
-    setLoading(true)
-    setResults(null)
     void fetchStatus()
   }, [fetchStatus])
 
@@ -85,6 +87,7 @@ export function DigitalTwinPage() {
 
   const tumorResults = (results?.tumor_results ?? null) as TumorResultsPayload | null
   const anatomyResults = (results?.anatomy_results ?? null) as AnatomyResultsPayload | null
+  const ichResults = results?.ich_results
   const metrics = (results?.metrics_vs_ground_truth ?? null) as TumorMetricsReport | null
 
   const tumorChartData = useMemo(() => {
@@ -240,6 +243,18 @@ export function DigitalTwinPage() {
         </div>
       )}
 
+      {(summary.status === 'queued' || summary.status === 'processing') && (
+        <div className="twin-loading-state" role="status">
+          <LoaderCircle size={24} className="spin" />
+          <div>
+            <strong>{summary.status === 'queued' ? 'Waiting for 3D inference' : 'Generating patient-specific reconstruction'}</strong>
+            <p>{summary.status === 'queued'
+              ? 'The analysis is durable in the backend queue. Results appear automatically when processing completes.'
+              : 'The current scan is being segmented and source-space meshes are being generated.'}</p>
+          </div>
+        </div>
+      )}
+
       {/* Summary metrics strip */}
       <div className="workstation-summary">
         <div>
@@ -278,22 +293,35 @@ export function DigitalTwinPage() {
 
       {summary.status === 'completed' && results && (
         <>
-          {/* Interactive patient-specific 3D viewer */}
-          <section className="workstation-panel twin-3d-section">
-            <div className="workstation-panel-heading">
+        {ichResults && <p>CT haemorrhage volume <strong>{ichResults.volume_cm3.toFixed(3)} cm³</strong></p>}
+        {!tumorResults && !anatomyResults && !ichResults && (
+            <div className="twin-loading-state" role="status">
+              <AlertCircle size={22} />
               <div>
-                <span className="panel-step">01</span>
-                <div>
-                  <h2>Patient-Specific 3D Reconstruction</h2>
-                  <p>Extracted directly from uploaded scan segmentation masks in RAS millimeters · drag to rotate, scroll to zoom, right-drag to pan</p>
-                </div>
+                <strong>No segmentation results were generated</strong>
+                <p>The current analysis completed, but it contains neither tumour nor anatomy results. No patient mesh is available.</p>
               </div>
             </div>
-            <PatientBrainViewer3D analysisId={summary.analysis_id} />
-          </section>
+          )}
+          {/* Interactive patient-specific 3D viewer */}
+        {(tumorResults || anatomyResults || ichResults) && (
+            <section className="workstation-panel twin-3d-section">
+              <div className="workstation-panel-heading">
+                <div>
+                  <span className="panel-step">01</span>
+                  <div>
+                    <h2>Patient-Specific 3D Reconstruction</h2>
+                    <p>Extracted from this analysis’s uploaded-scan masks in RAS millimeters · drag to rotate, scroll to zoom, right-drag to pan</p>
+                  </div>
+                </div>
+              </div>
+              <PatientBrainViewer3D analysisId={summary.analysis_id} />
+            </section>
+          )}
+          {tumorResults && <p className="muted-copy">Tumour subtype {tumorResults.tumor_subtype ?? 'not determined'}. Coloured regions show estimated tissue subregions.</p>}
 
           {/* Orthogonal MRI / mask slice viewer */}
-          <section className="workstation-panel twin-slice-section">
+          {summary.task !== 'ich' && <section className="workstation-panel twin-slice-section">
             <div className="workstation-panel-heading">
               <div>
                 <span className="panel-step">02</span>
@@ -308,7 +336,7 @@ export function DigitalTwinPage() {
               tumorMaskUrl={results.artifacts.tumor_mask}
               anatomyMaskUrl={results.artifacts.anatomy_mask}
             />
-          </section>
+          </section>}
 
           {/* Measurements grid */}
           <div className="twin-measurements-grid">
