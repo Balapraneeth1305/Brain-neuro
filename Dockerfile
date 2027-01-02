@@ -15,7 +15,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY app.py database.py models.py create_api_key.py cleanup_volumetric_storage.py analysis_lifecycle.py medical_io.py segmentation_service.py volumetric_router.py mesh_reconstruction.py anatomical_segmentation.py infer_anatomical.py tumor_segmentation_3d.py ./
-COPY brain_envelope.py instance_ct_segmentation.py prepare_instance_2022.py ./
+COPY brain_envelope.py instance_ct_segmentation.py prepare_instance_2022.py prepare_anatomical_pairs.py model_readiness.py tumor_postprocessing.json ./
 COPY best_unet_brats.pt ./
 COPY alembic.ini ./
 COPY alembic ./alembic

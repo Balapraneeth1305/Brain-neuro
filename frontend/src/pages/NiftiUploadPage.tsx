@@ -76,9 +76,32 @@ export function NiftiUploadPage() {
     (task !== 'anatomy' && !tumorReady) || (task !== 'tumor' && !anatomyReady)
   ))
   const missingModels = modelStatus ? [
-    ...(task !== 'ich' && task !== 'anatomy' && !tumorReady ? [{ name: 'Tumour', file: modelStatus.models.tumor_3d.checkpoint, setting: 'MODEL_3D_PATH' }] : []),
-    ...(task !== 'ich' && task !== 'tumor' && !anatomyReady ? [{ name: 'Anatomy', file: modelStatus.models.anatomy_3d.checkpoint, setting: 'MODEL_ANATOMY_PATH' }] : []),
-    ...(task === 'ich' && !modelStatus.models.ich_ct?.available ? [{ name: 'CT haemorrhage', file: modelStatus.models.ich_ct?.checkpoint ?? 'instance_ct_ich_unet.pt', setting: 'MODEL_ICH_PATH' }] : []),
+    ...(task !== 'ich' && task !== 'anatomy' && !tumorReady ? [{
+      name: 'Tumour',
+      file: modelStatus.models.tumor_3d.checkpoint,
+      setting: 'MODEL_3D_PATH',
+      reason: modelStatus.models.tumor_3d.unavailable_reason,
+      path: modelStatus.models.tumor_3d.configured_path,
+    }] : []),
+    ...(task !== 'ich' && task !== 'tumor' && !anatomyReady ? [{
+      name: 'Anatomy',
+      file: modelStatus.models.anatomy_3d.checkpoint,
+      setting: 'MODEL_ANATOMY_PATH',
+      reason: modelStatus.models.anatomy_3d.unavailable_reason,
+      path: modelStatus.models.anatomy_3d.configured_path,
+    }] : []),
+    ...(task === 'ich' && !modelStatus.models.ich_ct?.available ? [{
+      name: 'CT haemorrhage',
+      file: modelStatus.models.ich_ct?.checkpoint ?? 'instance_ct_ich_unet.pt',
+      setting: 'MODEL_ICH_PATH',
+      reason: modelStatus.models.ich_ct?.unavailable_reason,
+      path: modelStatus.models.ich_ct?.configured_path,
+    }] : []),
+  ] : []
+  const activeModelStatuses = modelStatus ? [
+    ...(task === 'tumor' || task === 'both' ? [['3D BraTS Tumour', modelStatus.models.tumor_3d] as const] : []),
+    ...(task === 'anatomy' || task === 'both' ? [['3D Anatomy', modelStatus.models.anatomy_3d] as const] : []),
+    ...(task === 'ich' && modelStatus.models.ich_ct ? [['CT Haemorrhage', modelStatus.models.ich_ct] as const] : []),
   ] : []
   const canSubmit =
     phase === 'idle' &&
@@ -141,6 +164,29 @@ export function NiftiUploadPage() {
         </div>
       )}
 
+      {modelStatus && activeModelStatuses.length > 0 && (
+        <div className="twin-model-details" aria-live="polite">
+          {activeModelStatuses.map(([name, status]) => (
+            <p key={name}>
+              <strong>{name}:</strong> {status.status_message ?? (status.available ? 'Model file found.' : 'Model file missing.')}{' '}
+              <small className="muted-copy">
+                Version {status.version}
+                {status.configured_path ? ` · ${status.configured_path}` : ''}
+                {status.required_modalities?.length ? ` · Inputs: ${status.required_modalities.join(', ')}` : ''}
+                {status.modality_scope ? ` · ${status.modality_scope}` : ''}
+              </small>
+            </p>
+          ))}
+        </div>
+      )}
+
+      {modelStatus && task === 'tumor' && (
+        <p className="muted-copy">
+          Standard preprocessing resamples to target spacing and performs per-modality z-score normalization; it does not
+          skull-strip. Skull-containing raw MRI is not validated, so segmentation quality may degrade. Research use only.
+        </p>
+      )}
+
       {error && (
         <div className="error-banner" role="alert">
           <AlertCircle size={19} />
@@ -154,7 +200,11 @@ export function NiftiUploadPage() {
           <div>
             <strong>Selected task needs trained 3D model files</strong>
             {missingModels.map(model => (
-              <p key={model.setting}>{model.name} requires <code>{model.file}</code>. Place the compatible trained file at the configured location or set <code>{model.setting}</code> to its path, then restart the backend.</p>
+              <div key={model.setting}>
+                <p>{model.name} requires <code>{model.file}</code>. Place the compatible trained file at the configured location or set <code>{model.setting}</code> to its path, then restart the backend.</p>
+                {model.path && <p className="muted-copy">Configured path: <code>{model.path}</code></p>}
+                {model.reason && <p className="muted-copy">Backend status: {model.reason}</p>}
+              </div>
             ))}
             <p>The included 2D model cannot replace these files. See <code>IMAGING_WORKFLOW.md</code> for setup.</p>
           </div>
@@ -231,7 +281,7 @@ export function NiftiUploadPage() {
           <p className="twin-hint-warn">Tumour segmentation requires T1, T1ce, T2 and FLAIR for the current research model.</p>
         )}
         {(task === 'tumor' || task === 'both') && (
-          <p className="muted-copy">The model estimates tumour regions on four co-registered, skull-stripped MRI sequences. The brain surface is an approximate atlas overlay. Histological tumour type is not determined.</p>
+          <p className="muted-copy">The model estimates tumour regions on four co-registered MRI sequences (T1, T1ce, T2, FLAIR) and expects skull-stripped inputs; raw skull-containing scans are not validated. Coloured regions are predicted tissue compartments based on imaging appearance, not histological tumour diagnoses. The brain surface is an approximate atlas overlay.</p>
         )}
 
         {phase !== 'idle' && (

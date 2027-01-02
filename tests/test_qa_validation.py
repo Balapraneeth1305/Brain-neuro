@@ -19,6 +19,8 @@ import gzip
 import hashlib
 import io
 import json
+import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -419,7 +421,13 @@ def test_backend_inference_failure_marks_job_failed_cleanly(tmp_path: Path) -> N
     run = client.post(f"/api/v1/analyses/{aid}/run?task=tumor", headers=headers)
     assert run.status_code == 202
 
-    st = client.get(f"/api/v1/analyses/{aid}", headers=headers).json()
+    deadline = time.monotonic() + 10
+    while True:
+        st = client.get(f"/api/v1/analyses/{aid}", headers=headers).json()
+        if st["status"] in {"completed", "failed"}:
+            break
+        assert time.monotonic() < deadline, f"analysis stayed {st['status']}"
+        time.sleep(0.05)
     assert st["status"] == "failed"
     assert "checkpoint not found" in st["error_message"].lower()
 
@@ -435,6 +443,44 @@ def test_backend_inference_failure_marks_job_failed_cleanly(tmp_path: Path) -> N
         files={"t1": ("T1.nii.gz", buf, "application/gzip")},
     )
     assert sync.status_code == 503
+    engine.dispose()
+
+
+def test_run_endpoint_queues_work_without_blocking_request(tmp_path: Path) -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_failing_tumor(modality_paths, artifact_dir, ground_truth_path=None):
+        started.set()
+        assert release.wait(10), "slow test runner was not released"
+        raise ServiceUnavailableError("slow simulated inference failure")
+
+    client, _, _, engine = _make_app(tmp_path, tumor_runner=slow_failing_tumor)
+    headers = {"X-API-Key": "qa-secret"}
+    buf = _nifti_bytes(np.arange(216, dtype=np.float32).reshape((6, 6, 6)) + 1.0, np.eye(4), tmp_path)
+    up = client.post("/api/v1/uploads", headers=headers, files={"t1": ("T1.nii.gz", buf, "application/gzip")})
+    aid = up.json()["analysis_id"]
+
+    request_started = time.monotonic()
+    run = client.post(f"/api/v1/analyses/{aid}/run?task=tumor", headers=headers)
+    assert run.status_code == 202
+    assert time.monotonic() - request_started < 5
+    assert run.json()["status"] in {"queued", "processing"}
+    assert started.wait(10), "background worker did not pick up the queued job"
+
+    status_while_running = client.get(f"/api/v1/analyses/{aid}", headers=headers).json()
+    assert status_while_running["status"] == "processing"
+    release.set()
+
+    deadline = time.monotonic() + 10
+    while True:
+        st = client.get(f"/api/v1/analyses/{aid}", headers=headers).json()
+        if st["status"] in {"completed", "failed"}:
+            break
+        assert time.monotonic() < deadline, f"analysis stayed {st['status']}"
+        time.sleep(0.05)
+    assert st["status"] == "failed"
+    assert "slow simulated inference failure" in st["error_message"]
     engine.dispose()
 
 

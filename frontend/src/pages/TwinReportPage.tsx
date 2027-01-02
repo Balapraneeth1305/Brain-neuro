@@ -132,29 +132,36 @@ function TwinReport({ analysisId }: { analysisId: string }) {
         {tumor && (
           <section className="report-section">
             <h2>Tumour volume measurements</h2>
-            <p>Tumour subtype {tumor.tumor_subtype ?? 'not determined by this segmentation model'}.</p>
+            <p>
+              Tumour subtype {tumor.tumor_subtype ?? 'not determined by this segmentation model'}. Regions below are
+              predicted tissue compartments from imaging appearance only, not histological tumour diagnoses.
+            </p>
+            <p>
+              Disjoint tissue components (NCR/NET, edema, enhancing) are mutually exclusive and sum to the whole-tumour volume.
+              Hierarchical BraTS regions (WT, TC, ET) overlap: ET is contained in TC, and TC is contained in WT.
+            </p>
             <table className="report-table">
-              <thead><tr><th>Sub-region</th><th>Volume (cm³)</th><th>Volume (mm³)</th></tr></thead>
+              <thead><tr><th>Region</th><th>Volume (cm³)</th><th>Volume (mm³)</th></tr></thead>
               <tbody>
                 {Object.entries(tumor.disjoint_volumes_cm3 ?? {}).map(([name, val]) => (
                   <tr key={name}>
-                    <td>{name}</td>
+                    <td>{name} (disjoint)</td>
                     <td>{val.toFixed(3)} cm³</td>
                     <td>{(tumor.disjoint_volumes_mm3?.[name] ?? 0).toFixed(1)} mm³</td>
                   </tr>
                 ))}
                 <tr className="total-row">
-                  <td>Whole tumour (WT)</td>
+                  <td>Whole tumour (WT, hierarchical)</td>
                   <td>{tumor.total_volume_cm3.toFixed(3)} cm³</td>
                   <td>{(tumor.hierarchical_volumes_mm3?.WT ?? 0).toFixed(1)} mm³</td>
                 </tr>
                 <tr>
-                  <td>Tumour core (TC)</td>
+                  <td>Tumour core (TC, hierarchical)</td>
                   <td>{(tumor.hierarchical_volumes_cm3?.TC ?? 0).toFixed(3)} cm³</td>
                   <td>{(tumor.hierarchical_volumes_mm3?.TC ?? 0).toFixed(1)} mm³</td>
                 </tr>
                 <tr>
-                  <td>Enhancing tumour (ET)</td>
+                  <td>Enhancing tumour (ET, hierarchical)</td>
                   <td>{(tumor.hierarchical_volumes_cm3?.ET ?? 0).toFixed(3)} cm³</td>
                   <td>{(tumor.hierarchical_volumes_mm3?.ET ?? 0).toFixed(1)} mm³</td>
                 </tr>
@@ -162,6 +169,14 @@ function TwinReport({ analysisId }: { analysisId: string }) {
             </table>
             {tumor.centroid_world_mm && (
               <p className="muted-copy">Whole-tumour RAS centroid: {tumor.centroid_world_mm.map((v) => v.toFixed(2)).join(', ')} mm</p>
+            )}
+            {(tumor.postprocessing || tumor.preprocessing) && (
+              <p className="muted-copy">
+                Processing: {tumor.preprocessing?.normalization ? String(tumor.preprocessing.normalization) : 'standard preprocessing'}
+                {tumor.preprocessing?.skull_stripping ? `; brain masking: ${String(tumor.preprocessing.skull_stripping)}` : ''}
+                {tumor.postprocessing?.thresholds ? `; thresholds: ${JSON.stringify(tumor.postprocessing.thresholds)}` : ''}.
+                Ground-truth metrics apply the same settings.
+              </p>
             )}
           </section>
         )}

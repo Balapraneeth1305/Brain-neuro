@@ -37,43 +37,107 @@ class ServiceUnavailableError(RuntimeError):
 
 
 def get_model_availability() -> dict[str, dict[str, Any]]:
-    """Report checkpoint availability without importing torch/monai or loading weights."""
+    """Report checkpoint availability and scope without importing torch/monai or loading weights."""
     from brain_envelope import template_paths
     from importlib.util import find_spec
+
     template, mask = template_paths()
     context_ready = template.is_file() and mask.is_file() and find_spec("SimpleITK") is not None
+    ich_ready = MODEL_ICH_PATH.is_file()
+    tumor_ready = MODEL_TUMOR_PATH.is_file()
+    anatomy_ready = MODEL_ANATOMY_PATH.is_file()
+    try:
+        from tumor_segmentation_3d import DEFAULT_POSTPROCESSING_PATH
+        postprocessing_path = str(DEFAULT_POSTPROCESSING_PATH)
+    except Exception:
+        postprocessing_path = "tumor_postprocessing.json"
     return {
         "brain_context": {
-            "available": context_ready, "checkpoint": "OASIS-30 template",
-            "version": "OASIS-30 affine", "configured_path": str(template),
+            "available": context_ready,
+            "checkpoint": "OASIS-30 template",
+            "version": "OASIS-30 affine",
+            "configured_path": str(template),
+            "template_mask_path": str(mask),
+            "required_modalities": ["T1"],
+            "status_message": (
+                "Approximate atlas-aligned brain surface context; it is not a validated brain segmentation or skull-stripping model."
+                if context_ready
+                else "Brain surface context unavailable: OASIS-30 template/mask or SimpleITK is missing."
+            ),
             "unavailable_reason": None if context_ready else "Brain context requires the OASIS template and SimpleITK.",
         },
         "ich_ct": {
-            "available": MODEL_ICH_PATH.is_file(),
+            "available": ich_ready,
             "checkpoint": MODEL_ICH_PATH.name,
             "version": MODEL_ICH_VERSION,
-            "unavailable_reason": None if MODEL_ICH_PATH.is_file() else "Set MODEL_ICH_PATH to a trained INSTANCE CT checkpoint.",
+            "configured_path": str(MODEL_ICH_PATH),
+            "required_modalities": ["CT"],
+            "modality_scope": "Binary CT intracranial haemorrhage only. MRI inputs are rejected; no tumour detection or X-ray support.",
+            "requires_hu_confirmation": True,
+            "status_message": (
+                "Trained CT haemorrhage checkpoint present. Research use only; inspect its held-out evaluation before use."
+                if ich_ready
+                else "No trained CT haemorrhage checkpoint configured. Training requires authorised labelled INSTANCE 2022 NCCT "
+                     "pairs (train/data + train/label), HU attestation, and challenge terms review."
+            ),
+            "validation_status": (
+                "Checkpoint file present; no clinical validation is implied." if ich_ready
+                else "Not trained or evaluated locally; labelled INSTANCE 2022 data are required."
+            ),
+            "preparation_command": (
+                "python prepare_instance_2022.py --dataset-root <authorised_INSTANCE_2022_root> "
+                "--output-root <prepared_instance> --confirm-hu --confirm-challenge-terms"
+            ),
+            "unavailable_reason": None if ich_ready else "Set MODEL_ICH_PATH to a trained INSTANCE CT checkpoint.",
         },
         "tumor_3d": {
-            "available": MODEL_TUMOR_PATH.is_file(),
+            "available": tumor_ready,
             "checkpoint": MODEL_TUMOR_PATH.name,
             "version": MODEL_TUMOR_VERSION,
             "configured_path": str(MODEL_TUMOR_PATH),
+            "required_modalities": ["T1", "T1ce", "T2", "FLAIR"],
+            "modality_scope": "MRI tumour segmentation only; CT inputs are rejected.",
+            "postprocessing_config_path": postprocessing_path,
+            "status_message": (
+                "3D BraTS research checkpoint present. Inputs must be co-registered, skull-stripped T1/T1ce/T2/FLAIR; "
+                "skull-containing raw MRI is not validated."
+                if tumor_ready
+                else "3D BraTS tumour checkpoint missing. Standard preprocessing does not skull-strip raw MRI."
+            ),
+            "validation_status": "Research segmentation output only; not clinically validated.",
+            "raw_mri_preprocessing": "RAS canonicalization, target-spacing resampling, per-modality z-score; optional experimental atlas brain mask via TUMOR_APPLY_BRAIN_MASK=1.",
             "unavailable_reason": (
                 None
-                if MODEL_TUMOR_PATH.is_file()
+                if tumor_ready
                 else f"3D BraTS tumour checkpoint not found at {MODEL_TUMOR_PATH}. "
                      "Set MODEL_3D_PATH or mount it into the container read-only."
             ),
         },
         "anatomy_3d": {
-            "available": MODEL_ANATOMY_PATH.is_file(),
+            "available": anatomy_ready,
             "checkpoint": MODEL_ANATOMY_PATH.name,
             "version": MODEL_ANATOMY_VERSION,
             "configured_path": str(MODEL_ANATOMY_PATH),
+            "required_modalities": ["T1"],
+            "modality_scope": "MRI T1 anatomy segmentation only; CT inputs are rejected.",
+            "status_message": (
+                "3D anatomical research checkpoint present. Outputs are research estimates requiring expert review."
+                if anatomy_ready
+                else "No trained 3D anatomy checkpoint configured. Training requires patient-space multi-subject T1 + "
+                     "verified DKT31 anatomy labels (e.g., Mindboggle-101 or documented OASIS-TRT propagation); "
+                     "the single OASIS template and atlas label map alone are not a training cohort."
+            ),
+            "validation_status": (
+                "Checkpoint file present; no clinical validation is implied." if anatomy_ready
+                else "Not trained or evaluated locally; labelled multi-subject T1 anatomy data are required."
+            ),
+            "preparation_command": (
+                "python prepare_anatomical_pairs.py --manifest <raw_pairs.jsonl> "
+                "--input-root <source_root> --output-root <prepared_anatomy> --dry-run"
+            ),
             "unavailable_reason": (
                 None
-                if MODEL_ANATOMY_PATH.is_file()
+                if anatomy_ready
                 else f"3D anatomical checkpoint not found at {MODEL_ANATOMY_PATH}. "
                      "Set MODEL_ANATOMY_PATH or mount it into the container read-only."
             ),
@@ -132,11 +196,16 @@ def run_ich_segmentation(ct_path: Path, artifact_dir: Path) -> dict[str, Any]:
     voxel_mm3 = abs(float(np.linalg.det(restored.affine[:3, :3])))
     return {
         "model_version": MODEL_ICH_VERSION,
-        "warnings": ["CT haemorrhage segmentation is research only."],
+        "warnings": [
+            "CT haemorrhage segmentation is research only and is a separate model from MRI tumour "
+            "segmentation. It does not detect tumours, does not support MRI inputs, and has not been "
+            "clinically validated."
+        ],
         "artifacts": {"ich_mask": mask_path.name},
         "results": {"hemorrhage_detected": count > 0, "voxel_count": count,
                     "volume_mm3": round(count * voxel_mm3, 3),
-                    "volume_cm3": round(count * voxel_mm3 / 1000, 4), "threshold": threshold},
+                    "volume_cm3": round(count * voxel_mm3 / 1000, 4), "threshold": threshold,
+                    "window": window, "target_spacing_mm": list(contract["target_spacing_mm"])},
     }
 
 
@@ -204,6 +273,7 @@ def run_tumor_segmentation(
         DEFAULT_THRESHOLD,
         calculate_tumor_volumes,
         load_individual_modality_paths,
+        load_postprocessing_config,
         predict_brats_volume,
         regions_to_brats_label_map,
         restore_regions_to_source,
@@ -217,10 +287,22 @@ def run_tumor_segmentation(
     interp_order = int(config["interpolation_order"])
     patch_size = tuple(int(v) for v in config["patch_size"])
     threshold = float(config.get("threshold", DEFAULT_THRESHOLD))
+    postprocessing = load_postprocessing_config(base_threshold=threshold)
     validate_checkpoint_missing_modality_support(
         config,
         modality_paths.keys(),
     )
+
+    apply_brain_mask = os.getenv("TUMOR_APPLY_BRAIN_MASK", "").strip().lower() in {"1", "true", "yes"}
+    brain_mask = None
+    brain_envelope_source = None
+    brain_envelope_error: str | None = None
+    if apply_brain_mask and "T1" in modality_paths:
+        from brain_envelope import estimate_brain_envelope
+        try:
+            brain_mask, brain_envelope_source = estimate_brain_envelope(modality_paths["T1"])
+        except (ImportError, OSError, ValueError, RuntimeError) as error:
+            brain_envelope_error = str(error)
 
     prepared, source_image = load_individual_modality_paths(
         modality_paths,
@@ -228,6 +310,7 @@ def run_tumor_segmentation(
         target_spacing_mm=target_spacing,
         interpolation_order=interp_order,
         allow_missing_modalities=True,
+        brain_mask=brain_mask,
     )
     with _TUMOR_LOCK:
         probs_canon, regions_canon = predict_brats_volume(
@@ -237,6 +320,7 @@ def run_tumor_segmentation(
             device,
             threshold=threshold,
             overlap=0.5,
+            postprocessing=postprocessing,
         )
 
     probs_src = restore_regions_to_source(probs_canon, prepared["resampled_affine"], source_image)
@@ -263,7 +347,21 @@ def run_tumor_segmentation(
         spacing_mm = tuple(float(v) for v in np.linalg.norm(prepared["resampled_affine"][:3, :3], axis=0))
         metrics = tumor_region_metrics(regions_canon, prepared["regions"].astype(bool), spacing_mm=spacing_mm)
 
-    warnings: list[str] = ["The tumour model was trained on skull-stripped MRI. Raw scans require validated preprocessing."]
+    warnings: list[str] = [
+        "The tumour model expects co-registered, skull-stripped T1/T1ce/T2/FLAIR MRI. "
+        "Standard preprocessing resamples to target spacing and z-scores intensities without "
+        "skull-stripping; skull-containing raw scans are not validated."
+    ]
+    if prepared["brain_mask_applied"]:
+        warnings.append(
+            "An experimental atlas-derived brain mask (OASIS-30 affine registration of T1) was applied "
+            "before normalization. It is approximate and has not been validated on labelled raw MRI."
+        )
+    elif brain_envelope_error is not None:
+        warnings.append(
+            f"Requested experimental brain masking was skipped because the brain envelope could not be "
+            f"generated: {brain_envelope_error}"
+        )
     if prepared["modalities_missing"] and not config.get("missing_modality_training_enabled", False):
         warnings.append(
             f"Missing modalities ({', '.join(prepared['modalities_missing'])}) were zero-filled; "
@@ -272,14 +370,53 @@ def run_tumor_segmentation(
     artifacts = {"tumor_mask": mask_path.name, "tumor_regions_wt_tc_et": regions_path.name}
     if "T1" in modality_paths:
         from brain_envelope import estimate_brain_envelope, save_brain_envelope
-        try:
-            envelope, envelope_source = estimate_brain_envelope(modality_paths["T1"])
-            envelope_path = artifact_dir / "brain_envelope.nii.gz"
-            save_brain_envelope(envelope, envelope_source, envelope_path)
-            artifacts["brain_envelope"] = envelope_path.name
-            warnings.append("Brain surface is an approximate atlas-aligned context. Review alignment with the scan.")
-        except (ImportError, OSError, ValueError, RuntimeError) as error:
-            warnings.append(f"Brain context could not be generated: {error}")
+        if brain_mask is not None and brain_envelope_source is not None:
+            envelope = brain_mask
+            envelope_source = brain_envelope_source
+        elif brain_envelope_error is not None:
+            envelope = None
+            envelope_source = None
+        else:
+            try:
+                envelope, envelope_source = estimate_brain_envelope(modality_paths["T1"])
+            except (ImportError, OSError, ValueError, RuntimeError) as error:
+                warnings.append(f"Brain context could not be generated: {error}")
+                envelope = None
+                envelope_source = None
+        if envelope is not None and envelope_source is not None:
+            try:
+                envelope_path = artifact_dir / "brain_envelope.nii.gz"
+                save_brain_envelope(envelope, envelope_source, envelope_path)
+                artifacts["brain_envelope"] = envelope_path.name
+                warnings.append("Brain surface is an approximate atlas-aligned context. Review alignment with the scan.")
+            except (OSError, ValueError) as error:
+                warnings.append(f"Brain context could not be saved: {error}")
+    elif brain_envelope_error is not None:
+        warnings.append(f"Brain context could not be generated: {brain_envelope_error}")
+
+    source_affine = np.asarray(source_image.affine, dtype=np.float64)
+    source_spacing = [float(v) for v in np.linalg.norm(source_affine[:3, :3], axis=0)]
+    resampled_spacing = [
+        float(v) for v in np.linalg.norm(np.asarray(prepared["resampled_affine"])[:3, :3], axis=0)
+    ]
+    preprocessing_summary = {
+        "pipeline": (
+            "RAS canonicalization -> resample to target spacing -> optional atlas brain mask -> "
+            "per-modality zero-preserving z-score"
+        ),
+        "target_spacing_mm": [float(v) for v in target_spacing],
+        "interpolation_order": interp_order,
+        "normalization": "per-modality z-score on nonzero foreground voxels",
+        "skull_stripping": "experimental_atlas_affine_mask" if prepared["brain_mask_applied"] else "none",
+        "brain_mask_applied": bool(prepared["brain_mask_applied"]),
+        "modalities_provided": prepared["modalities_provided"],
+        "modalities_missing": prepared["modalities_missing"],
+        "source_shape_xyz": [int(v) for v in source_image.shape[:3]],
+        "source_axis_codes": list(nib.aff2axcodes(source_affine)),
+        "source_voxel_spacing_mm": source_spacing,
+        "preprocessed_shape_xyz": [int(v) for v in prepared["resampled_shape"]],
+        "preprocessed_voxel_spacing_mm": resampled_spacing,
+    }
 
     return {
         "model_version": MODEL_TUMOR_VERSION,
@@ -301,6 +438,8 @@ def run_tumor_segmentation(
             "modalities_provided": prepared["modalities_provided"],
             "modalities_missing": prepared["modalities_missing"],
             "threshold": threshold,
+            "postprocessing": postprocessing,
+            "preprocessing": preprocessing_summary,
             "tumor_subtype": None,
             "tumor_subtype_status": "Not determined by this segmentation model",
             "label_encoding": {"0": "background", "1": "NCR/NET", "2": "edema", "4": "enhancing_tumor"},
@@ -339,7 +478,10 @@ def run_anatomy_segmentation(
     total_mm3 = sum(item["volume_mm3"] for item in structure_summary.values())
     return {
         "model_version": MODEL_ANATOMY_VERSION,
-        "warnings": [],
+        "warnings": [
+            "3D anatomical segmentation is a research estimate. Review structure boundaries and labels "
+            "against the source T1 before any downstream use; no clinical validation is implied."
+        ],
         "artifacts": {
             "anatomy_mask": mask_path.name,
         },

@@ -28,6 +28,21 @@ The following are research starting points, not interchangeable sources of “me
 | [KiTS23](https://kits-challenge.org/kits23/) | Contrast-enhanced abdominal CT with kidney, renal tumour, and renal cyst segmentation labels; a focused 3D segmentation benchmark. | The challenge describes CC BY-NC-SA 4.0 data terms and multiple contrast phases. Respect non-commercial/share-alike conditions, phase differences, and the official train/test protocol. |
 | [TotalSegmentator](https://github.com/wasserth/TotalSegmentator) | Candidate pretrained CT segmentation baseline and source of broad anatomical segmentation data; the project describes more than 100 structures and links separately downloadable CT data. | Treat its software/model license and the dataset/annotation terms as separate questions. Verify the exact release, task label map, permitted use, and whether labels are appropriate for the target task before training or evaluating against them. A pretrained segmenter is not independent ground truth. |
 
+### Brain CT tumour task (investigated; no compatible dataset acquired)
+
+A literature/catalogue survey for **labelled brain CT tumour** data found no dataset that is simultaneously (a) brain CT, (b) tumour (not haemorrhage) voxel labels, (c) 3D/NIfTI with patient-level splits, and (d) locally available under reviewed terms:
+
+| Candidate | Why it does not currently qualify |
+| --- | --- |
+| [GTS.ai Brain CT Segmentation Dataset (1000 studies, NIfTI)](https://gts.ai/dataset-download/brain-ct-segmentation-dataset-1000-studies/) | Brain CT with lesion masks, but licence/terms and label ontology (tumour vs other lesions) have not been reviewed or downloaded; provenance of annotations unknown. |
+| [SAROS (TCIA)](https://github.com/UMEssen/saros-dataset) | Heterogeneous sparse CT annotations from TCIA (includes head CT); not a dedicated brain-tumour cohort, download requires TCIA access and per-collection review. |
+| UPenn-GBM / RHUH-GBM / MU-Glioma (TCIA) | Glioma tumour segmentations exist, but the released NIfTI segmentations are **MRI** (skull-stripped, atlas-registered), not CT. |
+| BraTS (2021/2023/2025) | Multimodal **MRI** only; no CT tumour labels. |
+| RSNA-IHD / INSTANCE 2022 / MISTIE III / CQ500 | Intracranial **haemorrhage** or unlabeled CT. Haemorrhage predictions are never tumour predictions and cannot supervise a tumour task. |
+| MSD non-brain CT tasks (liver, pancreas, …) | Abdominal anatomy; not brain. |
+
+**Exact requirements before any CT tumour model work starts:** an authorised, patient-disjoint cohort of brain CT volumes in HU with expert tumour voxel masks (label ontology defining tumour vs oedema vs necrosis vs haemorrhage), NIfTI/DICOM with verified geometry and rescale metadata, documented provenance/licence permitting research use, and a predeclared held-out test split. Only then would a *separate* CT tumour checkpoint/contract (distinct from the binary ICH model) be implemented and integrated; until then the application reports CT tumour detection as unsupported.
+
 ### X-ray (illustrative chest-radiograph datasets)
 
 | Dataset | Available supervision | Caveats |

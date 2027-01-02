@@ -83,6 +83,15 @@ npm run preview
 
 The frontend uses `VITE_API_URL` (default same-origin) and polls `/health` every 15 seconds. Sign in with a generated API key; it is sent in the `X-API-Key` header and is never included in the production bundle. The health endpoint is public; prediction and analysis-history endpoints require a key.
 
+## Model readiness and research status
+
+Run `python model_readiness.py` (or `--json`) to inspect configured checkpoints, preprocessing/post-processing configuration, data prerequisites, and training blockers without training or fabricating anything. The same summary is returned under `readiness` by `GET /api/v1/models/status` and includes evaluation metrics only when a real report exists.
+
+- **MRI tumour segmentation** requires co-registered, skull-stripped T1, T1ce, T2, and FLAIR. Serving and evaluation share `tumor_postprocessing.json` (thresholds and cleanup selected on validation only). Standard inference does not skull-strip; `TUMOR_APPLY_BRAIN_MASK=1` enables an approximate experimental atlas mask that is not validated on labelled raw MRI. Hierarchical volumes (overlapping WT/TC/ET) and disjoint component volumes (NCR/NET, edema, enhancing; summing to WT) are reported separately. Exploratory held-out results on the same 15 previously inspected test cases are documented in `KAGGLE_TRAINING_RESULTS.md` (mean subject macro Dice 0.7206, IoU 0.6102, HD95 29.01 mm after post-processing; not clinically validated).
+- **MRI anatomy segmentation** requires a compatible 3D anatomy checkpoint. Training is blocked without a patient-space multi-subject labelled T1/anatomy cohort with subject-disjoint splits; the local single OASIS-30 template and DKT31 atlas are not a training cohort. Preparation preflight: `python prepare_anatomical_pairs.py --help`.
+- **CT haemorrhage segmentation** is a separate task/model from MRI tumour segmentation; it requires `X-API-Key`, CT input with operator-confirmed HU, and a trained INSTANCE checkpoint. It does not detect tumours and rejects MRI inputs. Training is blocked without authorised labelled INSTANCE 2022 `train/data` and `train/label` pairs and attestations. Preparation preflight: `python prepare_instance_2022.py --help`.
+- **CT tumour detection and X-ray inference** remain unsupported. Missing models return clear unavailable status/reasons; they are never silently substituted with the legacy 2D HDF5 model.
+
 ## Environment variables
 
 | Variable | Service | Purpose |
@@ -101,6 +110,14 @@ The frontend uses `VITE_API_URL` (default same-origin) and polls `/health` every
 | `MODEL_ANATOMY_FILENAME` | Docker Compose | Filename of the external 3D anatomical checkpoint in `MODEL_HOST_DIR`; default `anatomical_unet.pt` |
 | `MODEL_3D_PATH` | Backend / local process | Container or local absolute/relative path to the 3D tumour checkpoint; Docker Compose derives this from `MODEL_HOST_DIR` and `MODEL_3D_FILENAME` |
 | `MODEL_ANATOMY_PATH` | Backend / local process | Container or local absolute/relative path to the 3D anatomical checkpoint; Docker Compose derives this from `MODEL_HOST_DIR` and `MODEL_ANATOMY_FILENAME` |
+| `MODEL_ICH_FILENAME` | Docker Compose | Filename of the separate 3D CT haemorrhage checkpoint in `MODEL_HOST_DIR`; default `instance_ct_ich_unet.pt` |
+| `MODEL_ICH_PATH` | Backend / local process | Container or local path to the separate 3D CT haemorrhage checkpoint; Docker Compose derives this from `MODEL_HOST_DIR` and `MODEL_ICH_FILENAME` |
+| `MODEL_ICH_VERSION` | Backend | Version label persisted with CT haemorrhage results |
+| `TUMOR_POSTPROCESSING_CONFIG` | Backend | Optional JSON path overriding `tumor_postprocessing.json` (validation-selected thresholds, connected-component filtering, hole filling, and WT/TC/ET hierarchy) |
+| `TUMOR_APPLY_BRAIN_MASK` | Backend | Experimental opt-in (`1`/`true`) atlas-derived brain mask for skull-containing MRI before tumour inference; default is off because it is not validated on labelled raw MRI |
+| `INSTANCE_2022_ROOT` | Readiness report | Optional authorised INSTANCE 2022 dataset root checked for labelled CT training data availability |
+| `ANATOMY_PREPARED_MANIFEST` | Readiness report | Optional prepared multi-subject T1/anatomy manifest checked for anatomy training readiness |
+| `TUMOR_EVALUATION_REPORT` | Readiness report | Optional full-volume tumour evaluation JSON to surface in model readiness |
 | `JOB_LEASE_SECONDS` | Backend | Processing lease duration before a crashed worker's job can be recovered; default `3600` |
 | `JOB_POLL_SECONDS` | Backend | Database queue polling interval for the worker thread; default `1` second |
 | `ABANDONED_UPLOAD_HOURS` | Backend | Age after which an unstarted `uploaded` record and its files are removed; default `24` |
@@ -220,14 +237,14 @@ npm run build
 
 - Docker Compose startup could not be executed because Docker is unavailable in this runner.
 - Shared/production PostgreSQL was not exercised; migrations and the volumetric workflow were validated against a fresh disposable local PostgreSQL 19 database.
-- Compatible 3D tumour/anatomical checkpoints are missing. The workspace contains only `best_unet_brats.pt` (SHA-256 `52235C3D409A1B287151DA2A525D785179E0DAD4083E1ED9FDE069D3C56BA132`), which is a legacy 2D HDF5 UNet state dictionary. It has no 3D `config` and is rejected by both `load_brats_checkpoint()` and `load_model()`.
-- No `brats_3d_unet.pt` or `anatomical_unet.pt` is present, and no `models/` mount directory exists.
-- No project-level authorized/de-identified 3D MRI volume or MRI modality set is present. NIfTI files found under cached Python/package data are library test assets, not authorized patient data and are not used for inference.
-- Real model masking inference and generated patient meshes could not be run without the two compatible checkpoints and an authorized T1/T1ce/T2/FLAIR or T1 test volume.
-- Real GLB rendering in a browser is covered by build/component utilities but was not visually exercised in a WebGL browser session.
-- Real model-backed upload-to-3D workflow: blocked because no `brats_3d_unet.pt`, `anatomical_unet.pt`, or authorized/de-identified 3D MRI volume is present.
+- The repository does not bundle trained 3D checkpoints. `best_unet_brats.pt` (SHA-256 `52235C3D409A1B287151DA2A525D785179E0DAD4083E1ED9FDE069D3C56BA132`) is a legacy 2D HDF5 UNet state dictionary; it has no 3D `config` and is rejected by both `load_brats_checkpoint()` and `load_model()`. It is never substituted for 3D models.
+- Default checkpoint locations (`brats_3d_unet.pt`, `anatomical_unet.pt`, `research_checkpoints/instance_ct_ich_unet.pt`) are absent unless supplied through `MODEL_HOST_DIR`/`MODEL_3D_PATH`/`MODEL_ANATOMY_PATH`/`MODEL_ICH_PATH`. Run `python model_readiness.py` to see the effective configured paths, available local research assets, evaluation summaries, and blockers. In this workspace a research MRI tumour checkpoint is configured locally through `MODEL_3D_PATH`; anatomy and CT haemorrhage checkpoints remain unavailable.
+- Anatomy training is blocked without a patient-space multi-subject labelled T1/anatomy cohort with subject-disjoint splits; the single local OASIS-30 template and DKT31 atlas are not a training cohort.
+- CT haemorrhage training is blocked without authorised labelled INSTANCE 2022 `train/data` and `train/label` pairs plus HU/terms attestation.
+- Raw non-skull-stripped MRI preprocessing cannot be fully validated locally without paired labelled raw MRI data. `TUMOR_APPLY_BRAIN_MASK=1` is an experimental atlas-derived option and remains off by default with explicit caveats.
+- Real GLB rendering in a browser is covered by build/component utilities but was not visually exercised in a WebGL browser session. Live local browser checks of mesh rendering require a running browser/WebGL session.
 - Rotation, zoom, camera reset, structure visibility, and live GLB mesh loading require a browser/WebGL session with real generated meshes and have not been visually exercised.
-- Clinical validation and CT/X-ray detection are not claimed. No CT or X-ray trained model, clinical evidence, or CT inference support is included.
+- Clinical validation, CT tumour detection, and X-ray tumour detection are not claimed. The separate CT haemorrhage model is research-only and requires a trained INSTANCE checkpoint; no clinical evidence is included.
 
 ## API and storage
 
@@ -248,15 +265,16 @@ The provider-neutral deployment uses the root `Dockerfile` for the API and `fron
 
 1. Provision a managed PostgreSQL database with TLS, backups, and network access limited to the deployment host. Use a least-privileged application role and set `DATABASE_URL` to its TLS-enabled DSN.
 2. Copy `.env.example` to `.env`; set the real database URL and the exact public frontend origin in `ALLOWED_ORIGINS`. Keep `.env` private and supply `SENTRY_DSN` only when the monitoring project is approved for the environment.
-   For 3D MRI, place the externally trained checkpoints in a host directory and set `MODEL_HOST_DIR` in `.env`. The directory is mounted read-only at `/var/lib/neurotwin/models`. `MODEL_3D_FILENAME` and `MODEL_ANATOMY_FILENAME` must match the filenames inside that directory. Docker never substitutes `best_unet_brats.pt`, which is the separate 2D HDF5 model:
+   For 3D MRI/CT, place the externally trained checkpoints in a host directory and set `MODEL_HOST_DIR` in `.env`. The directory is mounted read-only at `/var/lib/neurotwin/models`. `MODEL_3D_FILENAME`, `MODEL_ANATOMY_FILENAME`, and `MODEL_ICH_FILENAME` must match the filenames inside that directory. Docker never substitutes `best_unet_brats.pt`, which is the separate 2D HDF5 model:
 
    ```text
    models/
    |-- brats_3d_unet.pt
-   `-- anatomical_unet.pt
+   |-- anatomical_unet.pt
+   `-- instance_ct_ich_unet.pt
    ```
 
-   The container paths are `/var/lib/neurotwin/models/brats_3d_unet.pt` and `/var/lib/neurotwin/models/anatomical_unet.pt` unless the filename variables are changed. Missing checkpoints do not stop the API from starting, but `/health` and `/api/v1/models/status` report them unavailable and 3D runs return a clear service-unavailable result.
+   The container paths are `/var/lib/neurotwin/models/brats_3d_unet.pt`, `/var/lib/neurotwin/models/anatomical_unet.pt`, and `/var/lib/neurotwin/models/instance_ct_ich_unet.pt` unless the filename variables are changed. `tumor_postprocessing.json` is baked into the image; mount a different config and set `TUMOR_POSTPROCESSING_CONFIG` only if needed. Missing checkpoints do not stop the API from starting, but `/health` and `/api/v1/models/status` report each model unavailable with its configured path and reason, and task runs return a clear service-unavailable result.
 3. Apply migrations before starting the service:
 
    ```powershell

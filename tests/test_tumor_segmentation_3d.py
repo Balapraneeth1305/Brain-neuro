@@ -366,3 +366,184 @@ def test_prepare_dataset_brats_manifest_loads_in_3d_pipeline(tmp_path: Path) -> 
     assert len(loaded) == 3
     assert {r["split"] for r in loaded} == {"train", "validation", "test"}
     assert all(r["label_kind"] == "brats_124" for r in loaded)
+
+def test_postprocessing_config_thresholds_components_and_hierarchy() -> None:
+    from tumor_segmentation_3d import (
+        apply_brats_postprocessing,
+        load_postprocessing_config,
+        normalize_postprocessing_config,
+    )
+
+    probs = np.zeros((3, 6, 6, 6), dtype=np.float32)
+    probs[0, 1:4, 1:4, 1:4] = 0.8
+    probs[1, 2:4, 2:4, 2:4] = 0.6
+    probs[2, 3, 3, 3] = 0.4
+    probs[0, 5, 5, 5] = 0.7  # isolated 1-voxel WT component
+
+    raw = apply_brats_postprocessing(
+        probs,
+        0.5,
+        {"thresholds": {"WT": 0.5, "TC": 0.55, "ET": 0.3}, "hierarchy_mode": "none"},
+    )
+    assert raw[0, 5, 5, 5] and raw[1].sum() == 8 and raw[2].sum() == 1
+
+    cleaned = apply_brats_postprocessing(
+        probs,
+        0.5,
+        {
+            "thresholds": {"WT": 0.5, "TC": 0.55, "ET": 0.3},
+            "hierarchy_mode": "intersection",
+            "min_component_voxels": {"WT": 2, "TC": 0, "ET": 0},
+        },
+    )
+    assert not cleaned[0, 5, 5, 5]
+    assert cleaned[2, 3, 3, 3]
+    assert bool(np.all(cleaned[1] <= cleaned[0]))
+
+    union = apply_brats_postprocessing(
+        probs,
+        0.5,
+        {"thresholds": {"WT": 0.5, "TC": 0.55, "ET": 0.3}, "hierarchy_mode": "union"},
+    )
+    assert bool(np.all(union[1] <= union[0])) and bool(np.all(union[2] <= union[1]))
+
+    with pytest.raises(BratsDataError, match="between 0 and 1"):
+        normalize_postprocessing_config({"thresholds": {"WT": 1.2}})
+    with pytest.raises(BratsDataError, match="hierarchy_mode"):
+        normalize_postprocessing_config({"hierarchy_mode": "invalid"})
+
+
+def test_postprocessing_config_file_loading(tmp_path: Path) -> None:
+    from tumor_segmentation_3d import load_postprocessing_config
+
+    config_path = tmp_path / "post.json"
+    config_path.write_text(
+        json.dumps({"thresholds": {"WT": 0.45, "TC": 0.35, "ET": 0.25}}),
+        encoding="utf-8",
+    )
+    loaded = load_postprocessing_config(config_path, base_threshold=0.5)
+    assert loaded["thresholds"] == {"WT": 0.45, "TC": 0.35, "ET": 0.25}
+    assert loaded["hierarchy_mode"] == "intersection"
+    assert loaded["enforce_hierarchy"] is True
+
+    missing = tmp_path / "missing.json"
+    with pytest.raises(BratsDataError, match="not found"):
+        load_postprocessing_config(missing)
+
+    from tumor_segmentation_3d import DEFAULT_POSTPROCESSING, DEFAULT_POSTPROCESSING_PATH
+
+    shipped = load_postprocessing_config(DEFAULT_POSTPROCESSING_PATH)
+    assert DEFAULT_POSTPROCESSING_PATH.is_file()
+    assert shipped == DEFAULT_POSTPROCESSING
+    assert shipped["hierarchy_mode"] == "intersection"
+    assert shipped["thresholds"] == {"WT": 0.55, "TC": 0.4, "ET": 0.5}
+
+
+def test_optional_brain_mask_is_resampled_and_zeroes_outside_brain(tmp_path: Path) -> None:
+    affine = np.eye(4, dtype=np.float64)
+    shape = (8, 8, 8)
+    image = (np.arange(np.prod(shape), dtype=np.float32).reshape(shape) + 10.0)
+    image[:2, :2, :2] = 50.0  # skull-like high intensity outside brain mask
+    t1_path = tmp_path / "t1.nii.gz"
+    _save_nifti(t1_path, image, affine)
+
+    brain_mask = np.zeros(shape, dtype=bool)
+    brain_mask[2:7, 2:7, 2:7] = True
+    prepared, _ = load_individual_modality_paths(
+        {"T1": t1_path},
+        allow_missing_modalities=True,
+        brain_mask=brain_mask,
+    )
+    assert prepared["brain_mask_applied"] is True
+    assert prepared["brain_mask_voxels"] == 5 * 5 * 5
+    # Outside brain mask is zeroed before z-score normalization, inside is nonzero.
+    t1_channel = prepared["image"][0]
+    assert np.all(t1_channel[:2, :2, :2] == 0.0)
+    assert np.any(t1_channel[2:7, 2:7, 2:7] != 0.0)
+
+    empty_mask = np.zeros(shape, dtype=bool)
+    with pytest.raises(BratsDataError, match="does not overlap"):
+        load_individual_modality_paths(
+            {"T1": t1_path},
+            allow_missing_modalities=True,
+            brain_mask=empty_mask,
+        )
+
+def test_evaluate_split_uses_cached_probabilities_and_shared_postprocessing(tmp_path: Path, monkeypatch) -> None:
+    import evaluate_brats_3d
+
+    shape = (8, 8, 8)
+    affine = np.eye(4, dtype=np.float64)
+    image = np.zeros((*shape, 4), dtype=np.float32)
+    for channel in range(4):
+        image[..., channel] = np.arange(np.prod(shape), dtype=np.float32).reshape(shape) + channel + 1.0
+    labels = np.zeros(shape, dtype=np.uint8)
+    labels[2:6, 2:6, 2:6] = 2
+    labels[3:5, 3:5, 3:5] = 1
+    labels[3, 3, 3] = 4
+    image_path = tmp_path / "case_image.nii.gz"
+    label_path = tmp_path / "case_label.nii.gz"
+    metadata_path = tmp_path / "case_metadata.json"
+    _save_nifti(image_path, image, affine)
+    _save_nifti(label_path, labels, affine)
+    metadata_path.write_text(
+        json.dumps({"modalities_in_channel_order": list(MODALITIES)}),
+        encoding="utf-8",
+    )
+
+    records = []
+    for split, subject in (("train", "S1"), ("validation", "S2"), ("test", "S3")):
+        records.append({
+            "task": "tumor",
+            "dataset": "synthetic",
+            "subject_key": subject,
+            "session_id": subject,
+            "split": split,
+            "label_kind": "brats_124",
+            "label_provenance": "synthetic",
+            "image_path": image_path.name,
+            "label_path": label_path.name,
+            "metadata_path": metadata_path.name,
+        })
+    manifest_path = tmp_path / "manifest.jsonl"
+    manifest_path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+
+    probs = np.zeros((3, *shape), dtype=np.float32)
+    probs[0, 2:6, 2:6, 2:6] = 0.9
+    probs[1, 3:5, 3:5, 3:5] = 0.9
+    probs[2, 3, 3, 3] = 0.9
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir()
+    np.savez_compressed(
+        cache_dir / "S3.npz",
+        probs=probs.astype(np.float16),
+        ref=brats_label_to_regions(labels).astype(np.uint8),
+        spacing=np.ones(3, dtype=np.float64),
+    )
+
+    monkeypatch.setattr(
+        evaluate_brats_3d,
+        "load_brats_checkpoint",
+        lambda *_args, **_kwargs: (
+            None,
+            {
+                "patch_size": [4, 4, 4],
+                "target_spacing_mm": [1.0, 1.0, 1.0],
+                "interpolation_order": 1,
+            },
+        ),
+    )
+    report = evaluate_brats_3d.evaluate_split(
+        manifest_path,
+        tmp_path,
+        tmp_path / "unused.pt",
+        tmp_path / "report.json",
+        split="test",
+        postprocessing={"thresholds": {"WT": 0.5, "TC": 0.5, "ET": 0.5}, "hierarchy_mode": "union"},
+        probability_cache_dir=cache_dir,
+    )
+    assert report["split"] == "test"
+    assert report["subject_count"] == 1
+    assert report["postprocessing"]["hierarchy_mode"] == "union"
+    assert report["mean_subject_macro_dice"] == pytest.approx(1.0)
+    assert (tmp_path / "report.json").is_file()

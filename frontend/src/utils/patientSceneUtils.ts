@@ -42,3 +42,46 @@ export function mapRasPointToThree(point: RasPoint, center: RasPoint): RasPoint 
     z === 0 ? 0 : z,
   ]
 }
+
+export type StructureCategory = 'anatomy' | 'tumor' | 'hemorrhage'
+
+/** Scale a structure's base opacity by the category-specific slider, capped at fully opaque. */
+export function scaleStructureOpacity(
+  baseOpacity: number,
+  category: StructureCategory,
+  anatomyScale: number,
+  tumorScale: number,
+): number {
+  const scale = category === 'anatomy' ? anatomyScale : tumorScale
+  return Math.min(1, baseOpacity * scale)
+}
+
+/** A structure is hidden only when explicitly toggled off; missing entries default to visible. */
+export function structureIsVisible(
+  visibleMap: Record<string, boolean>,
+  structureId: string,
+): boolean {
+  return visibleMap[structureId] !== false
+}
+
+/** Non-selected anatomy dims so the selected region stands out; abnormal regions never dim. */
+export function shouldDimStructure(
+  selectedId: string | null,
+  structureId: string,
+  category: StructureCategory,
+): boolean {
+  return selectedId !== null && selectedId !== structureId && category === 'anatomy'
+}
+
+/** Effective render opacity: selection promotes visibility, dimming reduces it. */
+export function effectiveStructureOpacity(options: {
+  opacity: number
+  selected: boolean
+  dimmed: boolean
+  isTumor: boolean
+}): number {
+  const { opacity, selected, dimmed, isTumor } = options
+  if (selected) return Math.max(opacity, isTumor ? 0.96 : 0.88)
+  if (dimmed) return opacity * 0.28
+  return opacity
+}

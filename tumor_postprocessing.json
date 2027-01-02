@@ -1,0 +1,19 @@
+{
+  "thresholds": {
+    "WT": 0.55,
+    "TC": 0.4,
+    "ET": 0.5
+  },
+  "enforce_hierarchy": true,
+  "hierarchy_mode": "intersection",
+  "min_component_voxels": {
+    "WT": 100,
+    "TC": 100,
+    "ET": 0
+  },
+  "fill_holes": {
+    "WT": true,
+    "TC": true,
+    "ET": false
+  }
+}

@@ -78,7 +78,7 @@ export interface AnalysisDetail extends AnalysisSummary {
 }
 
 const apiClient = axios.create({
-  baseURL: import.meta.env.VITE_API_URL ?? '',
+  baseURL: import.meta.env?.VITE_API_URL ?? '',
   timeout: 60 * 60 * 1000,
 })
 
@@ -184,6 +184,26 @@ export interface VolumetricModelStatus {
   available: boolean
   checkpoint: string
   version: string
+  configured_path?: string | null
+  unavailable_reason?: string | null
+  required_modalities?: string[]
+  modality_scope?: string
+  status_message?: string
+  validation_status?: string | null
+  postprocessing_config_path?: string
+  raw_mri_preprocessing?: string
+  preparation_command?: string
+}
+
+export interface ModelReadinessModel {
+  available: boolean
+  ready_for_inference: boolean
+  ready_for_training?: boolean
+  configured_path?: string
+  blockers?: string[]
+  training_blockers?: string[]
+  attestations_required?: string[]
+  preparation_command?: string
 }
 
 export interface VolumetricModelsStatusResponse {
@@ -194,6 +214,14 @@ export interface VolumetricModelsStatusResponse {
     brain_context?: VolumetricModelStatus
   }
   clinical_status: string
+  readiness?: {
+    models: {
+      tumor_3d: ModelReadinessModel
+      anatomy_3d: ModelReadinessModel
+      ich_ct: ModelReadinessModel
+    }
+    task_policy: Record<string, string>
+  } | null
 }
 
 export interface TumorRegionMetric {
@@ -235,6 +263,8 @@ export interface TumorResultsPayload {
   modalities_provided?: string[]
   modalities_missing?: string[]
   threshold?: number
+  postprocessing?: Record<string, unknown>
+  preprocessing?: Record<string, unknown>
   label_encoding?: Record<string, string>
 }
 
@@ -380,20 +410,57 @@ export async function fetchArtifactArrayBuffer(url: string, signal?: AbortSignal
   return data
 }
 
-export function getApiErrorMessage(error: unknown): string {
-  if (axios.isAxiosError<{ detail?: string; message?: string }>(error)) {
-    if (!error.response) {
-      if (error.code === 'ECONNABORTED') {
-        const seconds = Math.round((error.config?.timeout ?? 0) / 1000)
-        return `Request timed out${seconds ? ` after ${seconds} seconds` : ''}. Check the backend and retry.`
+function extractResponseMessage(value: unknown): string | null {
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    if (!trimmed || trimmed.startsWith('<')) return null
+    if (
+      (trimmed.startsWith('{') && trimmed.endsWith('}')) ||
+      (trimmed.startsWith('[') && trimmed.endsWith(']'))
+    ) {
+      try {
+        const parsed: unknown = JSON.parse(trimmed)
+        const nested = extractResponseMessage(parsed)
+        if (nested) return nested
+      } catch {
+        // Plain text response, not JSON.
       }
-      return `Backend unreachable: ${error.message || 'no response was received'}. Start the FastAPI server or verify VITE_API_URL and VITE_DEV_PROXY_TARGET.`
     }
+    return trimmed
+  }
+  if (Array.isArray(value)) {
+    const messages = value
+      .map((item) => extractResponseMessage(item))
+      .filter((item): item is string => Boolean(item))
+    return messages.length > 0 ? [...new Set(messages)].join(' ') : null
+  }
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>
+    for (const key of ['detail', 'message', 'error', 'msg']) {
+      const message = extractResponseMessage(record[key])
+      if (message) return message
+    }
+  }
+  return null
+}
 
-    const status = error.response.status
-    const detail = error.response.data?.detail || error.response.data?.message
-    if (typeof detail === 'string') return detail
-    const responseData = error.response.data as { status?: unknown; database?: unknown }
+export function getApiErrorMessage(error: unknown): string {
+  const errorRecord = error && typeof error === 'object'
+    ? error as {
+        isAxiosError?: boolean
+        response?: { status?: number; data?: unknown }
+        message?: string
+        code?: string
+        config?: { timeout?: number }
+      }
+    : null
+  const response = errorRecord?.response
+  const status = typeof response?.status === 'number' ? response.status : 0
+
+  if (response && status > 0) {
+    const detail = extractResponseMessage(response.data)
+    if (detail) return detail
+    const responseData = response.data as { status?: unknown; database?: unknown } | undefined
     if (status === 503 && typeof responseData?.database === 'string') {
       return `API health is degraded: database status is ${responseData.database}.`
     }
@@ -405,6 +472,14 @@ export function getApiErrorMessage(error: unknown): string {
     if (status === 413) return 'The upload exceeds the backend request-size or file-count limit.'
     if (status === 429) return 'Rate limit reached (30 requests per minute). Wait briefly, then retry.'
     return `Backend request failed with HTTP ${status}.`
+  }
+
+  if (errorRecord?.code === 'ECONNABORTED') {
+    const seconds = Math.round((errorRecord.config?.timeout ?? 0) / 1000)
+    return `Request timed out${seconds ? ` after ${seconds} seconds` : ''}. Check the backend and retry.`
+  }
+  if (axios.isAxiosError(error) || errorRecord?.isAxiosError === true) {
+    return `Backend unreachable: ${errorRecord?.message || 'no response was received'}. Start the FastAPI server or verify VITE_API_URL and VITE_DEV_PROXY_TARGET.`
   }
   return error instanceof Error ? error.message : 'Unexpected API error.'
 }

@@ -255,8 +255,12 @@ class VolumetricJobExecutor:
 
     def stop(self) -> None:
         self._stop.set()
+        self._wake.set()
         if self._thread is not None:
             self._thread.join(timeout=5)
+
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
 
     def wake(self) -> None:
         self._wake.set()
@@ -421,7 +425,7 @@ class VolumetricJobExecutor:
             claimed = self.claim_next_job()
             if claimed is None:
                 self._wake.clear()
-                self._stop.wait(self.poll_seconds)
+                self._wake.wait(self.poll_seconds)
                 continue
             job, worker_id = claimed
             _execute_job_worker(
@@ -633,7 +637,18 @@ def create_volumetric_router(
 
     @router.get("/models/status")
     def models_status() -> dict[str, Any]:
-        return {"models": get_model_availability(), "clinical_status": CLINICAL_DISCLAIMER}
+        payload: dict[str, Any] = {
+            "models": get_model_availability(),
+            "clinical_status": CLINICAL_DISCLAIMER,
+        }
+        try:
+            from model_readiness import build_readiness_report
+
+            payload["readiness"] = build_readiness_report()
+        except Exception:
+            # Availability details above are always returned even if readiness inspection fails.
+            payload["readiness"] = None
+        return payload
 
     @router.post("/uploads", status_code=201)
     @_apply_limit
@@ -765,21 +780,23 @@ def create_volumetric_router(
         db.refresh(job)
         if executor is not None:
             executor.wake()
-            claimed = executor.claim_specific_job(job.id, task)
-            if claimed is not None:
-                claimed_job, worker_id = claimed
-                _execute_job_worker(
-                    analysis_id=claimed_job.id,
-                    task=task,
-                    session_factory=factory,
-                    storage_root=storage_root,
-                    cleanup_inputs=cleanup_inputs_after_analysis,
-                    tumor_runner=tumor_runner,
-                    anatomy_runner=anatomy_runner,
-                    worker_id=worker_id,
-                    lease_seconds=executor.lease_seconds,
-                    lease_renewer=executor._renew_lease,
-                )
+            if not executor.is_running():
+                # Fallback for deployments/tests that did not start the background worker.
+                claimed = executor.claim_specific_job(job.id, task)
+                if claimed is not None:
+                    claimed_job, worker_id = claimed
+                    _execute_job_worker(
+                        analysis_id=claimed_job.id,
+                        task=task,
+                        session_factory=factory,
+                        storage_root=storage_root,
+                        cleanup_inputs=cleanup_inputs_after_analysis,
+                        tumor_runner=tumor_runner,
+                        anatomy_runner=anatomy_runner,
+                        worker_id=worker_id,
+                        lease_seconds=executor.lease_seconds,
+                        lease_renewer=executor._renew_lease,
+                    )
         db.expire_all()
         db.refresh(job)
         return _job_summary(job)

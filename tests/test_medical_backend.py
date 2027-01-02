@@ -1,5 +1,6 @@
 import hashlib
 import io
+import time
 import uuid
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -231,8 +232,14 @@ def test_full_upload_analyze_results_download_history_and_delete(backend, tmp_pa
     gt[3, 3, 1:3] = 4
     gt_bytes = _make_nifti_bytes(gt, affine, tmp_path=tmp_path, name="gt")
 
-    # 1. Public models status endpoint
-    assert client.get("/api/v1/models/status").status_code == 200
+    # 1. Public models status endpoint reports model scope and data readiness
+    status_resp = client.get("/api/v1/models/status")
+    assert status_resp.status_code == 200
+    status_payload = status_resp.json()
+    assert status_payload["models"]["ich_ct"]["required_modalities"] == ["CT"]
+    assert status_payload["readiness"] is not None
+    assert "tumor_3d" in status_payload["readiness"]["models"]
+    assert "multi-subject" in " ".join(status_payload["readiness"]["models"]["anatomy_3d"]["blockers"])
 
     # 2. Upload via generic filenames (auto modality detection) + ground truth
     upload_resp = client.post(
@@ -254,11 +261,22 @@ def test_full_upload_analyze_results_download_history_and_delete(backend, tmp_pa
     assert uploaded["modalities_provided"] == ["T1", "T1ce", "T2", "FLAIR"]
     assert uploaded["geometry"]["axis_codes"] == ["L", "A", "S"]
 
-    # 3. Trigger both tumour + anatomy segmentation (runs via BackgroundTasks)
+    # 3. Trigger both tumour + anatomy segmentation (queued for the background worker)
     run_resp = client.post(f"/api/v1/analyses/{analysis_id}/run?task=both", headers=headers_a)
     assert run_resp.status_code == 202, run_resp.text
+    assert run_resp.json()["status"] in {"queued", "processing", "completed"}
 
-    # 4. Retrieve full structured results
+    # 4. Wait for the background worker, then retrieve full structured results
+    deadline = time.monotonic() + 10
+    while True:
+        status_resp = client.get(f"/api/v1/analyses/{analysis_id}", headers=headers_a)
+        assert status_resp.status_code == 200, status_resp.text
+        current_status = status_resp.json()["status"]
+        if current_status in {"completed", "failed"}:
+            break
+        assert time.monotonic() < deadline, f"analysis stayed {current_status}"
+        time.sleep(0.05)
+    assert current_status == "completed", status_resp.text
     res_resp = client.get(f"/api/v1/analyses/{analysis_id}/results", headers=headers_a)
     assert res_resp.status_code == 200, res_resp.text
     results = res_resp.json()
@@ -353,6 +371,47 @@ def test_single_step_wait_mode_and_validation_rejections(backend, tmp_path: Path
     assert sync_resp.status_code == 200, sync_resp.text
     assert sync_resp.json()["status"] == "completed"
     assert sync_resp.json()["anatomy_results"]["detected_structure_count"] == 1
+
+
+def test_failed_uploads_require_auth_and_return_user_facing_messages(backend, tmp_path: Path) -> None:
+    client, storage_root, _ = backend
+    affine = np.eye(4, dtype=np.float64)
+    data = np.arange(8 * 8 * 8, dtype=np.float32).reshape((8, 8, 8)) + 1.0
+    valid = _make_nifti_bytes(data, affine, tmp_path=tmp_path, name="t1")
+
+    missing_key = client.post(
+        "/api/v1/uploads",
+        files={"t1": ("T1.nii.gz", valid, "application/gzip")},
+    )
+    assert missing_key.status_code == 401
+    assert missing_key.json()["detail"] == "Missing X-API-Key header."
+
+    invalid_key = client.post(
+        "/api/v1/uploads",
+        headers={"X-API-Key": "not-a-real-key"},
+        files={"t1": ("T1.nii.gz", valid, "application/gzip")},
+    )
+    assert invalid_key.status_code == 403
+    assert invalid_key.json()["detail"] == "Invalid API key."
+
+    headers = {"X-API-Key": "key-a"}
+    bad_extension = client.post(
+        "/api/v1/uploads",
+        headers=headers,
+        files={"t1": ("notes.txt", b"not a scan", "text/plain")},
+    )
+    assert bad_extension.status_code == 415
+    assert "NIfTI" in bad_extension.json()["detail"]
+
+    corrupt_scan = client.post(
+        "/api/v1/uploads",
+        headers=headers,
+        files={"t1": ("T1.nii.gz", b"not a gzip or nifti file", "application/gzip")},
+    )
+    assert corrupt_scan.status_code == 400
+    assert "gzip" in corrupt_scan.json()["detail"]
+
+    assert not storage_root.exists() or list(storage_root.iterdir()) == []
 
 
 def test_legacy_pixel_measurement_summary_has_no_physical_values() -> None:

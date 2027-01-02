@@ -318,7 +318,13 @@ function DigitalTwin({ analysisId }: { analysisId: string }) {
               <PatientBrainViewer3D analysisId={summary.analysis_id} />
             </section>
           )}
-          {tumorResults && <p className="muted-copy">Tumour subtype {tumorResults.tumor_subtype ?? 'not determined'}. Coloured regions show estimated tissue subregions.</p>}
+          {tumorResults && (
+            <p className="muted-copy">
+              Tumour subtype {tumorResults.tumor_subtype ?? 'not determined by this segmentation model'}.
+              Coloured regions show predicted tissue compartments from imaging appearance only; they are not
+              histological tumour diagnoses and require expert review.
+            </p>
+          )}
 
           {/* Orthogonal MRI / mask slice viewer */}
           {summary.task !== 'ich' && <section className="workstation-panel twin-slice-section">
@@ -346,18 +352,24 @@ function DigitalTwin({ analysisId }: { analysisId: string }) {
                   <div><span className="panel-step">03</span><div><h2>Tumour Volume Measurements</h2><p>Exact physical volumes from affine voxel spacing</p></div></div>
                 </div>
                 {tumorResults.hierarchical_volumes_cm3 && (
-                  <div className="twin-kpi-row">
-                    {(['WT', 'TC', 'ET'] as const).map((key) => (
-                      <div key={key} className="twin-kpi-box">
-                        <span>{key === 'WT' ? 'Whole Tumour (WT)' : key === 'TC' ? 'Tumour Core (TC)' : 'Enhancing (ET)'}</span>
-                        <strong>{(tumorResults.hierarchical_volumes_cm3?.[key] ?? 0).toFixed(3)} cm³</strong>
-                        <small>{(tumorResults.hierarchical_volumes_mm3?.[key] ?? 0).toFixed(1)} mm³</small>
-                      </div>
-                    ))}
-                  </div>
+                  <>
+                    <p className="muted-copy">
+                      Hierarchical BraTS regions (overlapping): WT contains TC, and TC contains ET. ET is included in both TC and WT.
+                    </p>
+                    <div className="twin-kpi-row">
+                      {(['WT', 'TC', 'ET'] as const).map((key) => (
+                        <div key={key} className="twin-kpi-box">
+                          <span>{key === 'WT' ? 'Whole Tumour (WT)' : key === 'TC' ? 'Tumour Core (TC)' : 'Enhancing (ET)'}</span>
+                          <strong>{(tumorResults.hierarchical_volumes_cm3?.[key] ?? 0).toFixed(3)} cm³</strong>
+                          <small>{(tumorResults.hierarchical_volumes_mm3?.[key] ?? 0).toFixed(1)} mm³</small>
+                        </div>
+                      ))}
+                    </div>
+                  </>
                 )}
                 {tumorChartData.length > 0 && (
                   <div style={{ width: '100%', height: '210px', marginTop: '14px' }}>
+                    <p className="muted-copy">Disjoint tissue components (mutually exclusive voxels; total equals WT):</p>
                     <ResponsiveContainer width="100%" height="100%">
                       <BarChart data={tumorChartData} margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
                         <CartesianGrid stroke="#e8eef6" vertical={false} />
@@ -372,6 +384,22 @@ function DigitalTwin({ analysisId }: { analysisId: string }) {
                       </BarChart>
                     </ResponsiveContainer>
                   </div>
+                )}
+                {(tumorResults.threshold !== undefined || tumorResults.postprocessing) && (
+                  <p className="muted-copy">
+                    Inference settings: thresholds{' '}
+                    {tumorResults.postprocessing?.thresholds
+                      ? Object.entries(tumorResults.postprocessing.thresholds as Record<string, number>)
+                          .map(([region, value]) => `${region} ≥ ${Number(value).toFixed(2)}`)
+                          .join(', ')
+                      : tumorResults.threshold !== undefined
+                        ? Number(tumorResults.threshold).toFixed(2)
+                        : 'n/a'}
+                    {tumorResults.preprocessing?.skull_stripping
+                      ? ` · brain masking: ${String(tumorResults.preprocessing.skull_stripping)}`
+                      : ''}
+                    . Ground-truth metrics below include the same post-processing.
+                  </p>
                 )}
                 {metrics && (
                   <div className="twin-subtable-wrap">

@@ -232,6 +232,19 @@ class RequestSizeLimitMiddleware:
         self.application = application
         self.max_bytes = max_bytes
 
+    async def _drain_request(self, receive: Any) -> None:
+        """Finish reading the request body so clients receive early error responses cleanly.
+
+        Browsers abort large multipart uploads with a generic network error when the
+        server sends a response and closes the connection before the request body has
+        been consumed. Draining the body first keeps the connection usable long enough
+        to deliver the structured 401/413 JSON error.
+        """
+        while True:
+            message = await receive()
+            if message["type"] != "http.request" or not message.get("more_body", False):
+                return
+
     async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
         if scope["type"] != "http":
             await self.application(scope, receive, send)
@@ -259,6 +272,7 @@ class RequestSizeLimitMiddleware:
             )
         )
         if protected_path and protected_method and not headers.get(b"x-api-key"):
+            await self._drain_request(receive)
             await self._send_unauthorized(send)
             return
 
@@ -269,6 +283,7 @@ class RequestSizeLimitMiddleware:
             except ValueError:
                 declared_size = 0
             if declared_size > self.max_bytes:
+                await self._drain_request(receive)
                 await self._send_too_large(send)
                 return
 
@@ -284,6 +299,10 @@ class RequestSizeLimitMiddleware:
                 received_size += len(message.get("body", b""))
                 if received_size > self.max_bytes:
                     oversized = True
+                    while message.get("more_body", False):
+                        message = await receive()
+                        if message["type"] != "http.request":
+                            break
                     return {"type": "http.request", "body": b"", "more_body": False}
             return message
 
@@ -661,6 +680,7 @@ async def predict_3d(
         DEFAULT_THRESHOLD,
         build_fastapi_prediction_payload,
         load_individual_modality_paths,
+        load_postprocessing_config,
         predict_brats_volume,
         restore_regions_to_source,
         tumor_region_metrics,
@@ -701,6 +721,7 @@ async def predict_3d(
             interp_order = int(config_3d["interpolation_order"])
             patch_size = tuple(int(v) for v in config_3d["patch_size"])
             threshold = float(config_3d.get("threshold", DEFAULT_THRESHOLD))
+            postprocessing = load_postprocessing_config(base_threshold=threshold)
 
             prepared, source_image = load_individual_modality_paths(
                 modality_paths,
@@ -720,6 +741,7 @@ async def predict_3d(
                 device,
                 threshold=threshold,
                 overlap=0.5,
+                postprocessing=postprocessing,
             )
             probs_src = restore_regions_to_source(probs_canon, prepared["resampled_affine"], source_image)
             regions_src = restore_regions_to_source(regions_canon, prepared["resampled_affine"], source_image)
@@ -742,11 +764,23 @@ async def predict_3d(
                 model_version=MODEL_3D_VERSION,
                 metrics=metrics,
             )
+            built["warnings"] = [
+                "The tumour model expects co-registered, skull-stripped T1/T1ce/T2/FLAIR MRI. "
+                "Standard preprocessing does not perform skull-stripping; raw skull-containing scans are not validated."
+            ]
             if prepared["modalities_missing"] and not config_3d.get("missing_modality_training_enabled", False):
-                built["warnings"] = [
+                built["warnings"].append(
                     f"Missing modalities ({', '.join(prepared['modalities_missing'])}) were zero-filled; "
                     "this checkpoint was trained without modality dropout."
-                ]
+                )
+            built["postprocessing"] = postprocessing
+            built["preprocessing"] = {
+                "target_spacing_mm": [float(v) for v in target_spacing],
+                "interpolation_order": interp_order,
+                "normalization": "per-modality z-score on nonzero foreground voxels",
+                "skull_stripping": "none",
+                "brain_mask_applied": False,
+            }
             return built
 
     try:

@@ -10,6 +10,10 @@ import { NiftiSliceViewer } from './NiftiSliceViewer'
 import {
   getPatientCameraDistance,
   getSceneSpan,
+  effectiveStructureOpacity,
+  shouldDimStructure,
+  scaleStructureOpacity,
+  structureIsVisible,
   validatePatientSceneManifest,
 } from '../utils/patientSceneUtils'
 import {
@@ -94,7 +98,7 @@ function StructureMesh({
   onSelect: (id: string) => void
 }) {
   const isTumor = structure.category !== 'anatomy'
-  const effectiveOpacity = selected ? Math.max(opacity, isTumor ? 0.96 : 0.88) : dimmed ? opacity * 0.28 : opacity
+  const effectiveOpacity = effectiveStructureOpacity({ opacity, selected, dimmed, isTumor })
   const transparent = effectiveOpacity < 0.999
 
   return (
@@ -179,19 +183,21 @@ function PatientScene({
         <group position={[-cx, -cy, -cz]}>
           {manifest.structures.map((structure) => {
             const geometry = geometries[structure.id]
-            if (!geometry || visibleMap[structure.id] === false) return null
+            if (!geometry || !structureIsVisible(visibleMap, structure.id)) return null
             const baseOpacity = opacityOverrides[structure.id] ?? structure.default_opacity
-            const scaledOpacity =
-              structure.category !== 'anatomy'
-                ? Math.min(1, baseOpacity * tumorOpacityScale)
-                : Math.min(1, baseOpacity * anatomyOpacityScale)
+            const scaledOpacity = scaleStructureOpacity(
+              baseOpacity,
+              structure.category,
+              anatomyOpacityScale,
+              tumorOpacityScale,
+            )
             return (
               <StructureMesh
                 key={structure.id}
                 structure={structure}
                 geometry={geometry}
                 selected={selectedId === structure.id}
-                dimmed={selectedId !== null && selectedId !== structure.id && structure.category === 'anatomy'}
+                dimmed={shouldDimStructure(selectedId, structure.id, structure.category)}
                 opacity={scaledOpacity}
                 wireframe={wireframe}
                 onSelect={onSelect}
@@ -777,6 +783,9 @@ export function PatientBrainViewer3D({
               <div>Surface area: <b>{selectedStructure.surface_area_mm2.toFixed(1)} mm²</b></div>
               <div>Voxels: <b>{selectedStructure.voxel_count.toLocaleString()}</b></div>
               <div>RAS centroid: <b>{selectedStructure.centroid_ras_mm.map((v) => v.toFixed(1)).join(', ')} mm</b></div>
+              <div>
+                RAS bounding box: <b>{selectedStructure.bbox_ras_mm.max.map((v, i) => (v - selectedStructure.bbox_ras_mm.min[i]).toFixed(1)).join(' × ')} mm</b>
+              </div>
               <div>Mesh: {selectedStructure.vertex_count.toLocaleString()} verts · {selectedStructure.face_count.toLocaleString()} faces</div>
             </div>
             <label style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '6px' }}>
@@ -832,7 +841,7 @@ export function PatientBrainViewer3D({
         {/* Scrollable structure list */}
         <div style={{ overflowY: 'auto', display: 'flex', flexDirection: 'column', gap: '4px', flex: 1 }}>
           {filteredStructures.map((s) => {
-            const isVisible = visibleMap[s.id] !== false
+            const isVisible = structureIsVisible(visibleMap, s.id)
             const isSelected = selectedId === s.id
             return (
               <div

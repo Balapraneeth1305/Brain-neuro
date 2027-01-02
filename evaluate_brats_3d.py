@@ -19,35 +19,57 @@ from tumor_segmentation_3d import (
     calculate_tumor_volumes,
     load_brats_checkpoint,
     load_brats_manifest,
+    load_postprocessing_config,
     load_prepared_case,
     predict_brats_volume,
     tumor_region_metrics,
 )
 
 
-def evaluate_test_split(
+def evaluate_split(
     manifest_path: Path,
     data_root: Path,
     checkpoint_path: Path,
     output_path: Path,
+    split: str = "test",
     drop_modalities: tuple[str, ...] = (),
     threshold: float = DEFAULT_THRESHOLD,
     force_cpu: bool = False,
+    postprocessing: dict[str, Any] | Path | None = None,
+    probability_cache_dir: Path | None = None,
 ) -> dict[str, Any]:
+    """Evaluate a checkpoint on one subject-disjoint split (test or validation)."""
+    if split not in {"test", "validation"}:
+        raise BratsDataError("Evaluation split must be 'test' or 'validation'.")
     records = load_brats_manifest(manifest_path, data_root)
-    test_records = [r for r in records if r["split"] == "test"]
-    if not test_records:
-        raise BratsDataError("No held-out BraTS test records found.")
-    test_subjects = {r["subject_key"] for r in test_records}
-    train_val_subjects = {r["subject_key"] for r in records if r["split"] in {"train", "validation"}}
-    if test_subjects & train_val_subjects:
-        raise BratsDataError("Subject leakage detected between test and train/validation splits.")
+    eval_records = [r for r in records if r["split"] == split]
+    if not eval_records:
+        raise BratsDataError(f"No held-out BraTS {split} records found.")
+    eval_subjects = {r["subject_key"] for r in eval_records}
+    other_subjects = {
+        r["subject_key"] for r in records if r["split"] != split
+    }
+    if eval_subjects & other_subjects:
+        raise BratsDataError(
+            f"Subject leakage detected between {split} and other splits."
+        )
 
     device = "cuda" if torch.cuda.is_available() and not force_cpu else "cpu"
     model, config = load_brats_checkpoint(checkpoint_path, device)
     patch_size = tuple(int(v) for v in config["patch_size"])
     target_spacing = tuple(float(v) for v in config["target_spacing_mm"])
     interp_order = int(config["interpolation_order"])
+    if postprocessing is None:
+        resolved_postprocessing = load_postprocessing_config(base_threshold=threshold)
+    elif isinstance(postprocessing, Path):
+        resolved_postprocessing = load_postprocessing_config(postprocessing, base_threshold=threshold)
+    else:
+        from tumor_segmentation_3d import normalize_postprocessing_config
+
+        resolved_postprocessing = normalize_postprocessing_config(postprocessing, base_threshold=threshold)
+
+    if probability_cache_dir is not None:
+        probability_cache_dir.mkdir(parents=True, exist_ok=True)
 
     per_subject: list[dict[str, Any]] = []
     region_stats: dict[str, dict[str, list[float]]] = {
@@ -55,8 +77,8 @@ def evaluate_test_split(
         for name in REGION_NAMES
     }
 
-    for record in test_records:
-        print(f"Evaluating held-out subject {record['subject_key']}", flush=True)
+    for record in eval_records:
+        print(f"Evaluating {split} subject {record['subject_key']}", flush=True)
         prepared, _ = load_prepared_case(
             Path(record["image_path"]),
             Path(record["metadata_path"]),
@@ -65,16 +87,47 @@ def evaluate_test_split(
             interpolation_order=interp_order,
             drop_modalities=drop_modalities,
         )
-        _, pred_regions = predict_brats_volume(
-            model,
-            prepared["image"],
-            patch_size,
-            device,
-            threshold=threshold,
-            overlap=0.5,
+        cache_path = (
+            probability_cache_dir / f"{record['subject_key']}.npz"
+            if probability_cache_dir is not None
+            else None
         )
-        spacing_mm = tuple(float(v) for v in np.linalg.norm(prepared["resampled_affine"][:3, :3], axis=0))
-        metrics = tumor_region_metrics(pred_regions, prepared["regions"].astype(bool), spacing_mm=spacing_mm)
+        if cache_path is not None and cache_path.is_file():
+            cached = np.load(cache_path)
+            probabilities = cached["probs"].astype(np.float32)
+            reference_regions = cached["ref"].astype(bool)
+            spacing_mm = tuple(float(v) for v in cached["spacing"])
+            if reference_regions.shape != prepared["regions"].shape:
+                raise BratsDataError(
+                    f"Cached validation probabilities shape mismatch for {record['subject_key']}."
+                )
+        else:
+            probabilities, _ = predict_brats_volume(
+                model,
+                prepared["image"],
+                patch_size,
+                device,
+                threshold=threshold,
+                overlap=0.5,
+                postprocessing={"thresholds": {name: 1e-6 for name in REGION_NAMES}, "hierarchy_mode": "none"},
+            )
+            spacing_mm = tuple(
+                float(v) for v in np.linalg.norm(prepared["resampled_affine"][:3, :3], axis=0)
+            )
+            reference_regions = prepared["regions"].astype(bool)
+            if cache_path is not None:
+                np.savez_compressed(
+                    cache_path,
+                    probs=probabilities.astype(np.float16),
+                    ref=reference_regions.astype(np.uint8),
+                    spacing=np.asarray(spacing_mm, dtype=np.float64),
+                )
+        pred_regions = predict_brats_volume_postprocess(
+            probabilities,
+            threshold=threshold,
+            postprocessing=resolved_postprocessing,
+        )
+        metrics = tumor_region_metrics(pred_regions, reference_regions, spacing_mm=spacing_mm)
         volumes = calculate_tumor_volumes(pred_regions, prepared["resampled_affine"])
         per_subject.append({
             "subject_key": record["subject_key"],
@@ -116,10 +169,13 @@ def evaluate_test_split(
 
     report = {
         "checkpoint": str(checkpoint_path),
-        "dataset": test_records[0]["dataset"],
-        "test_subject_count": len(test_subjects),
+        "dataset": eval_records[0]["dataset"],
+        "split": split,
+        "subject_count": len(eval_subjects),
+        "test_subject_count": len(eval_subjects) if split == "test" else None,
         "dropped_modalities": list(drop_modalities),
         "threshold": threshold,
+        "postprocessing": resolved_postprocessing,
         "mean_subject_macro_dice": float(np.mean(macro_dice)) if macro_dice else None,
         "mean_subject_macro_iou": float(np.mean(macro_iou)) if macro_iou else None,
         "mean_subject_macro_hd95_mm": float(np.mean(macro_hd95)) if macro_hd95 else None,
@@ -132,30 +188,73 @@ def evaluate_test_split(
     return report
 
 
+def predict_brats_volume_postprocess(
+    probabilities: np.ndarray,
+    threshold: float,
+    postprocessing: dict[str, Any],
+) -> np.ndarray:
+    """Apply the shared binary post-processing without re-running the network."""
+    from tumor_segmentation_3d import apply_brats_postprocessing
+
+    return apply_brats_postprocessing(probabilities, threshold=threshold, config=postprocessing)
+
+
+def evaluate_test_split(
+    manifest_path: Path,
+    data_root: Path,
+    checkpoint_path: Path,
+    output_path: Path,
+    drop_modalities: tuple[str, ...] = (),
+    threshold: float = DEFAULT_THRESHOLD,
+    force_cpu: bool = False,
+    postprocessing: dict[str, Any] | Path | None = None,
+    probability_cache_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Backward-compatible wrapper for held-out test evaluation."""
+    return evaluate_split(
+        manifest_path,
+        data_root,
+        checkpoint_path,
+        output_path,
+        split="test",
+        drop_modalities=drop_modalities,
+        threshold=threshold,
+        force_cpu=force_cpu,
+        postprocessing=postprocessing,
+        probability_cache_dir=probability_cache_dir,
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--data-root", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--output", type=Path, default=Path("brats_3d_test_metrics.json"))
+    parser.add_argument("--split", choices=("test", "validation"), default="test")
     parser.add_argument("--drop-modality", action="append", choices=MODALITIES, default=[])
     parser.add_argument("--threshold", type=float, default=DEFAULT_THRESHOLD)
+    parser.add_argument("--postprocessing-config", type=Path)
+    parser.add_argument("--probability-cache-dir", type=Path)
     parser.add_argument("--cpu", action="store_true")
     args = parser.parse_args()
     try:
-        report = evaluate_test_split(
+        report = evaluate_split(
             args.manifest,
             args.data_root,
             args.checkpoint,
             args.output,
+            split=args.split,
             drop_modalities=tuple(args.drop_modality),
             threshold=args.threshold,
             force_cpu=args.cpu,
+            postprocessing=args.postprocessing_config,
+            probability_cache_dir=args.probability_cache_dir,
         )
     except (BratsDataError, RuntimeError, OSError, ValueError) as error:
         parser.error(str(error))
     print(
-        f"Test subjects={report['test_subject_count']} "
+        f"Split={report['split']} subjects={report['subject_count']} "
         f"macro_dice={report['mean_subject_macro_dice']} "
         f"macro_iou={report['mean_subject_macro_iou']} "
         f"macro_hd95_mm={report['mean_subject_macro_hd95_mm']}"

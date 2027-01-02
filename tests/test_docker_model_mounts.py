@@ -8,6 +8,8 @@ def test_dockerfile_creates_read_only_mount_targets() -> None:
     dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "/var/lib/neurotwin/models" in dockerfile
     assert "/var/lib/neurotwin/analyses" in dockerfile
+    assert "tumor_postprocessing.json" in dockerfile
+    assert "model_readiness.py" in dockerfile
 
 
 def test_compose_mounts_external_model_directory_read_only() -> None:
@@ -50,3 +52,10 @@ def test_model_availability_reports_configured_path_and_reason(tmp_path: Path, m
     assert availability["anatomy_3d"]["available"] is False
     assert str(anatomy_path) in availability["anatomy_3d"]["configured_path"]
     assert "MODEL_ANATOMY_PATH" in availability["anatomy_3d"]["unavailable_reason"]
+    assert availability["ich_ct"]["available"] is False
+    assert str(segmentation_service.MODEL_ICH_PATH) == availability["ich_ct"]["configured_path"]
+    assert "MODEL_ICH_PATH" in availability["ich_ct"]["unavailable_reason"]
+    assert "INSTANCE" in availability["ich_ct"]["status_message"]
+    assert availability["tumor_3d"]["required_modalities"] == ["T1", "T1ce", "T2", "FLAIR"]
+    assert availability["anatomy_3d"]["required_modalities"] == ["T1"]
+    assert availability["ich_ct"]["required_modalities"] == ["CT"]

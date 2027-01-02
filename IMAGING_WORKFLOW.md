@@ -34,6 +34,23 @@ See the separate [CT and X-ray research roadmap](CT_XRAY_RESEARCH_ROADMAP.md) fo
 
 All outputs are research estimates. They are unsuitable for clinical diagnosis or treatment decisions without independent validation and appropriate review. Use only authorized, de-identified data.
 
+## Model readiness, preprocessing, and post-processing status
+
+Run the read-only readiness report to inspect configured checkpoint paths, dataset inventory, and training blockers without loading weights or changing data:
+
+```powershell
+python model_readiness.py
+python model_readiness.py --json
+```
+
+The same readiness summary is included under `readiness` in `GET /api/v1/models/status`. It separates inference availability from training readiness. It does not train models or fabricate checkpoints.
+
+- **Tumour (MRI)**: expects co-registered, skull-stripped T1, T1ce, T2 and FLAIR. Standard inference performs RAS canonicalization, target-spacing resampling, per-modality zero-preserving z-score normalization, and validation-selected BraTS post-processing. It does **not** perform skull-stripping. Setting `TUMOR_APPLY_BRAIN_MASK=1` applies an experimental OASIS-30 affine brain mask derived from T1 before normalization; this is approximate and has not been validated on labelled raw (skull-containing) MRI. The reported brain surface is an approximate atlas-aligned context, not a validated brain segmentation.
+- **Tumour post-processing**: thresholds, connected-component filtering, hole filling, and WT/TC/ET hierarchy handling are loaded from `tumor_postprocessing.json` (or `TUMOR_POSTPROCESSING_CONFIG`). The selected config (WT 0.55, TC 0.40, ET 0.50, intersection hierarchy, 100-voxel WT/TC component filter, WT/TC hole filling) was chosen on the validation split only; exploratory held-out test results and caveats are in `KAGGLE_TRAINING_RESULTS.md`. The same function is used by serving, `/predict-3d`, and evaluation. Report `hierarchical_volumes_cm3` (overlapping WT/TC/ET regions) separately from `disjoint_volumes_cm3` (mutually exclusive NCR/NET, edema, enhancing components, which sum to WT).
+- **Anatomy (MRI T1)**: requires a compatible 3D anatomy checkpoint at `MODEL_ANATOMY_PATH`. Training additionally requires a patient-space multi-subject T1 + verified anatomy-label cohort with subject-disjoint splits (for example Mindboggle-101 manual DKT31 labels, or documented per-subject OASIS-TRT propagation with saved transforms and terms review). The local OASIS-30 template and single DKT31 atlas label map are not a training cohort. Preparation preflight: `python prepare_anatomical_pairs.py --manifest <raw_pairs.jsonl> --input-root <source_root> --output-root <prepared_anatomy> --dry-run`.
+- **CT haemorrhage (NCCT)**: separate task from tumour and MRI. Requires a CT NIfTI with operator-confirmed HU and a trained INSTANCE checkpoint at `MODEL_ICH_PATH`. CT inputs are rejected by tumour/anatomy; MRI inputs are rejected by CT haemorrhage. Training requires authorised labelled INSTANCE 2022 `train/data` and `train/label` pairs, HU attestation, and challenge-terms review. Preparation preflight: `python prepare_instance_2022.py --dataset-root <authorised_INSTANCE_2022_root> --output-root <prepared_instance> --confirm-hu --confirm-challenge-terms`.
+- **CT tumour detection and single X-ray inference** remain unsupported.
+
 ## Final acceptance status
 
 Passed:

@@ -12,6 +12,7 @@ import base64
 import io
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -38,6 +39,17 @@ DEFAULT_NUM_RES_UNITS = 2
 DEFAULT_NORM = "INSTANCE"
 DEFAULT_DROPOUT = 0.1
 DEFAULT_THRESHOLD = 0.5
+# Inference post-processing defaults. Validation-driven overrides are stored in
+# tumor_postprocessing.json next to this module (or TUMOR_POSTPROCESSING_CONFIG).
+DEFAULT_POSTPROCESSING: dict[str, Any] = {
+    "thresholds": {"WT": 0.55, "TC": 0.4, "ET": 0.5},
+    "enforce_hierarchy": True,
+    "hierarchy_mode": "intersection",
+    "min_component_voxels": {"WT": 100, "TC": 100, "ET": 0},
+    "fill_holes": {"WT": True, "TC": True, "ET": False},
+}
+POSTPROCESSING_CONFIG_ENV = "TUMOR_POSTPROCESSING_CONFIG"
+DEFAULT_POSTPROCESSING_PATH = Path(__file__).with_name("tumor_postprocessing.json")
 CLINICAL_DISCLAIMER = (
     "Research segmentation output only. Not cleared or validated for clinical diagnosis, "
     "surgical planning, or treatment decisions."
@@ -190,6 +202,141 @@ def regions_to_brats_label_map(region_masks: np.ndarray, enforce_hierarchy: bool
     return label_map
 
 
+def normalize_postprocessing_config(
+    config: dict[str, Any] | None = None,
+    base_threshold: float = DEFAULT_THRESHOLD,
+) -> dict[str, Any]:
+    """Validate and fill a BraTS post-processing configuration.
+
+    Thresholds are per region (WT, TC, ET), components are filtered by 3D
+    6-connected voxel count, and hierarchical consistency can be applied as
+    ``intersection`` (children restricted to parents), ``union`` (parents
+    expanded to contain children, as in the exported label map), or ``none``.
+    """
+    if not math.isfinite(base_threshold) or not 0.0 < base_threshold < 1.0:
+        raise BratsDataError("Base threshold must be a finite value between 0 and 1.")
+    source = dict(config or {})
+    thresholds_source = source.get("thresholds")
+    if thresholds_source is None:
+        scalar = source.get("threshold", base_threshold)
+        if not isinstance(scalar, (int, float)) or isinstance(scalar, bool):
+            raise BratsDataError("postprocessing 'threshold' must be a number.")
+        thresholds_source = {name: float(scalar) for name in REGION_NAMES}
+    if not isinstance(thresholds_source, dict):
+        raise BratsDataError("postprocessing 'thresholds' must be an object keyed by WT, TC, ET.")
+    thresholds: dict[str, float] = {}
+    for name in REGION_NAMES:
+        value = thresholds_source.get(name, base_threshold)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise BratsDataError(f"postprocessing threshold for {name} must be numeric.")
+        value = float(value)
+        if not math.isfinite(value) or not 0.0 < value < 1.0:
+            raise BratsDataError(f"postprocessing threshold for {name} must be between 0 and 1.")
+        thresholds[name] = value
+
+    hierarchy_mode = source.get("hierarchy_mode")
+    if hierarchy_mode is None:
+        hierarchy_mode = "intersection" if source.get("enforce_hierarchy", True) else "none"
+    if hierarchy_mode not in {"intersection", "union", "none"}:
+        raise BratsDataError("postprocessing hierarchy_mode must be intersection, union, or none.")
+
+    min_components = source.get("min_component_voxels", {})
+    fill_holes = source.get("fill_holes", {})
+    if not isinstance(min_components, dict) or not isinstance(fill_holes, dict):
+        raise BratsDataError("min_component_voxels and fill_holes must be objects keyed by region.")
+    normalized_min: dict[str, int] = {}
+    normalized_fill: dict[str, bool] = {}
+    for name in REGION_NAMES:
+        minimum = min_components.get(name, 0)
+        if isinstance(minimum, bool) or not isinstance(minimum, int) or minimum < 0:
+            raise BratsDataError(f"min_component_voxels for {name} must be a non-negative integer.")
+        normalized_min[name] = minimum
+        fill_value = fill_holes.get(name, False)
+        if not isinstance(fill_value, bool):
+            raise BratsDataError(f"fill_holes for {name} must be a boolean.")
+        normalized_fill[name] = fill_value
+    return {
+        "thresholds": thresholds,
+        "enforce_hierarchy": hierarchy_mode != "none",
+        "hierarchy_mode": hierarchy_mode,
+        "min_component_voxels": normalized_min,
+        "fill_holes": normalized_fill,
+    }
+
+
+def load_postprocessing_config(
+    path: Path | None = None,
+    base_threshold: float = DEFAULT_THRESHOLD,
+) -> dict[str, Any]:
+    """Load a validated post-processing JSON config.
+
+    If no explicit path is given, ``TUMOR_POSTPROCESSING_CONFIG`` is consulted,
+    then ``tumor_postprocessing.json`` beside this module. Missing files fall
+    back to documented defaults.
+    """
+    candidate = path
+    if candidate is None:
+        env_value = os.getenv(POSTPROCESSING_CONFIG_ENV, "").strip()
+        candidate = Path(env_value) if env_value else DEFAULT_POSTPROCESSING_PATH
+    candidate = Path(candidate)
+    if not candidate.is_file():
+        if path is not None:
+            raise BratsDataError(f"Post-processing config not found: {candidate}.")
+        return normalize_postprocessing_config(None, base_threshold=base_threshold)
+    try:
+        raw = json.loads(candidate.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise BratsDataError(f"Could not read post-processing config {candidate}: {error}") from error
+    if not isinstance(raw, dict):
+        raise BratsDataError("Post-processing config must be a JSON object.")
+    return normalize_postprocessing_config(raw, base_threshold=base_threshold)
+
+
+def apply_brats_postprocessing(
+    probabilities: np.ndarray,
+    threshold: float = DEFAULT_THRESHOLD,
+    config: dict[str, Any] | None = None,
+) -> np.ndarray:
+    """Convert region probabilities (3, X, Y, Z) to binary masks with validation-tuned cleanup."""
+    probs = np.asarray(probabilities, dtype=np.float32)
+    if probs.ndim != 4 or probs.shape[0] != len(REGION_NAMES):
+        raise BratsDataError(
+            f"Expected region probabilities shaped (3, X, Y, Z), got {probs.shape}."
+        )
+    if not np.isfinite(probs).all():
+        raise BratsDataError("Region probabilities contain non-finite values.")
+    settings = normalize_postprocessing_config(config, base_threshold=threshold)
+    from scipy import ndimage
+
+    masks = [
+        probs[index] >= settings["thresholds"][name]
+        for index, name in enumerate(REGION_NAMES)
+    ]
+    structure = ndimage.generate_binary_structure(3, 1)
+    for index, name in enumerate(REGION_NAMES):
+        mask = masks[index]
+        if settings["fill_holes"][name] and mask.any():
+            mask = ndimage.binary_fill_holes(mask)
+        minimum = settings["min_component_voxels"][name]
+        if minimum > 1 and mask.any():
+            labels, count = ndimage.label(mask, structure=structure)
+            if count:
+                sizes = ndimage.sum(mask, labels, index=np.arange(1, count + 1))
+                keep = np.zeros(count + 1, dtype=bool)
+                keep[1:] = sizes >= minimum
+                mask = keep[labels]
+        masks[index] = mask.astype(bool)
+
+    mode = settings["hierarchy_mode"]
+    if mode == "intersection":
+        masks[1] &= masks[0]
+        masks[2] &= masks[1]
+    elif mode == "union":
+        masks[1] |= masks[2]
+        masks[0] |= masks[1]
+    return np.stack(masks, axis=0).astype(bool)
+
+
 def normalize_modality_volume(volume: np.ndarray, allow_empty: bool = False) -> np.ndarray:
     """Per-modality zero-preserving z-score normalization on nonzero foreground voxels.
 
@@ -257,6 +404,39 @@ def _canonicalize_and_resample_label(
     return validate_brats_label_array(np.asanyarray(resampled.dataobj))
 
 
+def _resample_brain_mask_to_reference(
+    brain_mask: np.ndarray,
+    brain_mask_affine: np.ndarray,
+    reference_shape: tuple[int, int, int],
+    reference_affine: np.ndarray,
+) -> np.ndarray:
+    mask = np.asarray(brain_mask)
+    if mask.ndim != 3:
+        raise BratsDataError(f"Brain mask must be 3D, got shape {mask.shape}.")
+    if not np.isfinite(mask).all():
+        raise BratsDataError("Brain mask contains non-finite values.")
+    mask_affine = np.asarray(brain_mask_affine, dtype=np.float64)
+    if (
+        mask_affine.shape != (4, 4)
+        or not np.isfinite(mask_affine).all()
+        or abs(float(np.linalg.det(mask_affine[:3, :3]))) < 1e-8
+    ):
+        raise BratsDataError("Brain mask must have a finite invertible 4x4 affine.")
+    mask_image = nib.Nifti1Image((mask > 0).astype(np.uint8), mask_affine)
+    if (
+        tuple(int(dim) for dim in mask.shape) == tuple(int(dim) for dim in reference_shape)
+        and np.allclose(mask_affine, reference_affine, atol=1e-3, rtol=0)
+    ):
+        result = mask > 0
+    else:
+        canonical = nib.as_closest_canonical(mask_image)
+        resampled = resample_from_to(canonical, (reference_shape, reference_affine), order=0)
+        result = np.asanyarray(resampled.dataobj) > 0
+    if not result.any():
+        raise BratsDataError("Brain mask does not overlap the preprocessed MRI grid.")
+    return result
+
+
 def preprocess_modality_dict(
     modality_arrays: dict[str, np.ndarray],
     source_image: nib.spatialimages.SpatialImage,
@@ -265,15 +445,20 @@ def preprocess_modality_dict(
     target_spacing_mm: tuple[float, float, float] = TARGET_SPACING_MM,
     interpolation_order: int = INTERPOLATION_ORDER,
     allow_missing_modalities: bool = False,
+    brain_mask: np.ndarray | None = None,
+    brain_mask_affine: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Unified preprocessing used identically by training, evaluation, CLI, and FastAPI.
 
     Steps:
         1. Canonicalize to closest RAS and resample to target isotropic spacing (exact
            pass-through when already RAS at target spacing).
-        2. Per-modality zero-preserving z-score normalization on nonzero voxels.
-        3. Zero-fill any missing modalities (only if allow_missing_modalities=True).
-        4. Resample ground-truth label mask with nearest-neighbor (order=0) if supplied.
+        2. Optionally apply a source-space brain mask (nearest-neighbor resampled) before
+           normalization. This experimental option is intended for skull-containing
+           research scans; it is not required for skull-stripped BraTS-style inputs.
+        3. Per-modality zero-preserving z-score normalization on nonzero voxels.
+        4. Zero-fill any missing modalities (only if allow_missing_modalities=True).
+        5. Resample ground-truth label mask with nearest-neighbor (order=0) if supplied.
     """
     present = [name for name in MODALITIES if name in modality_arrays and modality_arrays[name] is not None]
     missing = [name for name in MODALITIES if name not in present]
@@ -303,6 +488,20 @@ def preprocess_modality_dict(
     resampled_shape = tuple(int(dim) for dim in first_resampled.shape)
     resampled_affine = first_affine
 
+    target_brain_mask: np.ndarray | None = None
+    if brain_mask is not None:
+        mask_values = np.asarray(brain_mask)
+        if mask_values.ndim != 3 or mask_values.shape != source_image.shape[:3]:
+            raise BratsDataError(
+                f"Brain mask shape {mask_values.shape} must match source MRI shape {source_image.shape[:3]}."
+            )
+        target_brain_mask = _resample_brain_mask_to_reference(
+            mask_values,
+            source_affine if brain_mask_affine is None else brain_mask_affine,
+            resampled_shape,
+            resampled_affine,
+        )
+
     for idx, name in enumerate(MODALITIES):
         if name not in modality_arrays or modality_arrays[name] is None:
             channels.append(np.zeros(resampled_shape, dtype=np.float32))
@@ -323,6 +522,8 @@ def preprocess_modality_dict(
                 target_spacing=target_spacing_mm,
                 interpolation_order=interpolation_order,
             )
+        if target_brain_mask is not None:
+            vol = np.where(target_brain_mask, vol, 0.0).astype(np.float32, copy=False)
         channels.append(normalize_modality_volume(vol, allow_empty=False))
 
     stacked = np.stack(channels, axis=0).astype(np.float32)  # (4, X, Y, Z)
@@ -333,6 +534,8 @@ def preprocess_modality_dict(
         "modality_mask": modality_mask,
         "modalities_provided": present,
         "modalities_missing": missing,
+        "brain_mask_applied": target_brain_mask is not None,
+        "brain_mask_voxels": int(target_brain_mask.sum()) if target_brain_mask is not None else None,
     }
     if label_array is not None:
         if label_affine is None:
@@ -415,6 +618,7 @@ def load_individual_modality_paths(
     target_spacing_mm: tuple[float, float, float] = TARGET_SPACING_MM,
     interpolation_order: int = INTERPOLATION_ORDER,
     allow_missing_modalities: bool = True,
+    brain_mask: np.ndarray | None = None,
 ) -> tuple[dict[str, Any], nib.spatialimages.SpatialImage]:
     """Load individual 3D NIfTI modality files, validate co-registration, and preprocess."""
     valid_paths = {name: Path(path) for name, path in modality_paths.items() if name in MODALITIES and path is not None}
@@ -460,6 +664,7 @@ def load_individual_modality_paths(
         target_spacing_mm=target_spacing_mm,
         interpolation_order=interpolation_order,
         allow_missing_modalities=allow_missing_modalities,
+        brain_mask=brain_mask,
     )
     return prepared, reference_image
 
@@ -910,11 +1115,13 @@ def predict_brats_volume(
     device: str,
     threshold: float = DEFAULT_THRESHOLD,
     overlap: float = 0.5,
+    postprocessing: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Run MONAI sliding-window inference on a preprocessed (4, X, Y, Z) array.
 
     Returns:
         (probabilities, binary_regions), both shaped (3, X, Y, Z) in [WT, TC, ET] order.
+        Binary regions are produced by ``apply_brats_postprocessing``.
     """
     import torch
     from monai.inferers import sliding_window_inference
@@ -935,4 +1142,5 @@ def predict_brats_volume(
         probs = torch.sigmoid(logits)[0].cpu().numpy()
     crop = (slice(None),) + tuple(slice(0, original_shape[axis]) for axis in range(3))
     probs = probs[crop].astype(np.float32)
-    return probs, (probs >= threshold).astype(bool)
+    regions = apply_brats_postprocessing(probs, threshold=threshold, config=postprocessing)
+    return probs, regions
